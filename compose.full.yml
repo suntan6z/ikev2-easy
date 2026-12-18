@@ -1,0 +1,59 @@
+# The VPN server and its page. Settings are in .env, written by install.sh.
+name: ikev2-easy
+services:
+  vpn:
+    image: ${VPN_IMAGE:-hwdsl2/ipsec-vpn-server:latest}
+    container_name: ikev2-vpn
+    hostname: ikev2-vpn
+    restart: unless-stopped
+    environment:
+      VPN_DNS_NAME: ${VPN_HOST:-}         # empty = the public IP address, found by the image itself
+      VPN_CLIENT_NAME: first-device
+      VPN_IKEV2_ONLY: "yes"
+      VPN_PROTECT_CONFIG: "yes"
+      VPN_DNS_SRV1: ${DNS1:-9.9.9.9}
+      VPN_DNS_SRV2: ${DNS2:-}
+    ports:
+      - "500:500/udp"
+      - "4500:4500/udp"
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: 1
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.all.rp_filter: 0
+      net.ipv4.conf.default.accept_redirects: 0
+      net.ipv4.conf.default.send_redirects: 0
+      net.ipv4.conf.default.rp_filter: 0
+    volumes:
+      - data:/etc/ipsec.d         # the VPN's certificates and every device's key
+      - pluto:/run/pluto          # its control socket
+
+  ikev2-easy:
+    build:
+      context: .
+      args: { VPN_IMAGE: "${VPN_IMAGE:-hwdsl2/ipsec-vpn-server:latest}" }
+    image: ikev2-easy:latest
+    container_name: ikev2-easy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    environment:
+      MODE: full
+      HOME_NET: ${HOME_NET:-192.168.1.0/24}
+      LAN_IP: ${LAN_IP:-}
+      SETUP_CODE: ${SETUP_CODE:?run install.sh first}
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8090}:8080"
+    volumes:
+      - data:/etc/ipsec.d
+      - pluto:/run/pluto:ro
+      - page:/data                # admin account, client names, history
+    depends_on: [vpn]
+
+volumes:
+  data:
+  pluto:
+  page:

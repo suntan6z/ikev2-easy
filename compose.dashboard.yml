@@ -1,0 +1,28 @@
+# Only the page, for a VPN that already runs in Docker. Settings are in .env, written by install.sh.
+name: ikev2-easy
+services:
+  ikev2-easy:
+    build:
+      context: .
+      args: { VPN_IMAGE: "${VPN_IMAGE:?run install.sh first}" }
+    image: ikev2-easy:latest
+    container_name: ikev2-easy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    environment:
+      MODE: dashboard
+      HOME_NET: ${HOME_NET:-192.168.1.0/24}
+      LAN_IP: ${LAN_IP:-}
+      SETUP_CODE: ${SETUP_CODE:?run install.sh first}
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8090}:8080"
+    volumes:
+      - "${VPN_DATA:?run install.sh first}:/etc/ipsec.d"
+      - "${VPN_SOCKET:?run install.sh first}:/run/pluto:ro"
+      - page:/data
+
+volumes:
+  page:

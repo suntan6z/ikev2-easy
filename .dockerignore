@@ -1,0 +1,10 @@
+.git
+.github
+.env
+.env.*
+docs
+**/__pycache__
+**/.DS_Store
+**/._*
+*.backup
+*.tar.gz

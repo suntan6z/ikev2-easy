@@ -1,0 +1,22 @@
+[Unit]
+Description=ikev2-easy, the page that manages the IKEv2 VPN
+After=network-online.target ipsec.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/ikev2-easy.env
+Environment=WWW_DIR=/opt/ikev2-easy/www SETUP_DIR=/opt/ikev2-easy DATA_DIR=/var/lib/ikev2-easy
+ExecStart=/usr/bin/python3 -I -u /opt/ikev2-easy/manager.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StateDirectory=ikev2-easy
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/etc/ipsec.d
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
