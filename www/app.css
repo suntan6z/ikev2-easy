@@ -281,11 +281,15 @@ dialog .close { position: absolute; top: 18px; right: 18px; background: var(--fi
 }
 @media (prefers-contrast: more) { :root { --line:rgba(0,0,0,.5); --subtle:#3d474c; --panel-line:rgba(0,0,0,.5); } .dark { --line:rgba(255,255,255,.5); --subtle:#d0d6d9; --panel-line:rgba(255,255,255,.5); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
-.center { flex-direction: column; } .text-btn.about { margin-top: 18px; color: var(--subtle); font-size: 13px; }
+.center { flex-direction: column; }
 /* Safari on an iPhone gives this field a width and a look of its own */
 input[type=datetime-local] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%; text-align: left; } input[type=datetime-local]::-webkit-date-and-time-value { text-align: left; margin: 0; }
 .flag { font-size: 17px; line-height: 1; vertical-align: -2px; } .place { display: inline-flex; align-items: center; gap: 6px; } .geo-on { color: var(--accent-text); font-size: 14px; }
-.geo-credit { margin-top: 28px; text-align: center; font-size: 12px; } .geo-credit a:hover { text-decoration: underline; }
+footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 24px; width: calc(100% - 32px); max-width: 58rem; margin: 0 auto; padding: 16px 4px calc(20px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); font-size: 13px; line-height: 20px; color: var(--subtle); }
+footer > * { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 2px 10px; } footer nav { gap: 2px 20px; } footer b { font-weight: 600; color: var(--muted); }
+.version { padding: 1px 7px; border: 1px solid var(--line); border-radius: 7px; font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+footer a, footer button { display: inline-flex; min-height: 32px; align-items: center; gap: 3px; color: inherit; font-size: inherit; } footer a:hover, footer button:hover { color: var(--foreground); }
+@media (min-width: 700px) { footer { justify-content: space-between; } }
 .choice { display: grid; gap: 8px; } .opt .choice label { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start; padding: 12px 14px; border-radius: 14px; border: 1px solid transparent; background: var(--fill); cursor: pointer; }
 .choice label:has(:checked) { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 7%, transparent); } .choice label:has(:focus-visible) { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
 .choice input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); } .choice b { display: block; font-size: 14px; line-height: 20px; font-weight: 550; color: var(--foreground); } .choice small { display: block; margin-top: 1px; font-size: 13px; line-height: 18px; font-weight: 400; color: var(--muted); }

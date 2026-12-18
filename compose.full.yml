@@ -44,6 +44,7 @@ services:
       MODE: full
       HOME_NET: ${HOME_NET:-192.168.1.0/24}
       LAN_IP: ${LAN_IP:-}
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-}
       SETUP_CODE: ${SETUP_CODE:?run install.sh first}
     ports:
       - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8090}:8080"

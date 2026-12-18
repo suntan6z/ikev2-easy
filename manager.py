@@ -11,7 +11,7 @@ shared with the VPN's container, and this program has no access to Docker itself
   enable   = the serial number comes off that list
   delete   = the serial number stays on the list for good, certificate removed
 """
-import base64, hashlib, hmac, http.server, io, ipaddress, json, mmap, os, plistlib, re, secrets, shutil, signal
+import base64, contextlib, hashlib, hmac, http.server, io, ipaddress, json, mmap, os, plistlib, re, secrets, shutil, signal
 import socket, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, traceback, urllib.error, urllib.request, uuid, zlib
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -26,7 +26,7 @@ DATA = os.environ.get("DATA_DIR", "/data")
 WWW = os.environ.get("WWW_DIR", "/app/www")
 BIND = os.environ.get("BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 MODE = os.environ.get("MODE", "dashboard")                  # "full" = installed together with the VPN
 LAN_IP = os.environ.get("LAN_IP", "")                       # only shown in the set-up guide
 SETUP_CODE = os.environ.get("SETUP_CODE", "")               # whoever has it may create the admin account
@@ -50,6 +50,8 @@ live = {"ok": False, "updated": 0, "sessions": {}}
 kicked = {}
 fails = {}
 refresh_due = False
+block_due = False                   # the block list, or the rules of what clients may reach, could not be
+home_due = False                    # brought up to date: the poll loop tries again
 
 
 class Problem(Exception):
@@ -345,25 +347,35 @@ def apply_blocklist(fresh=False):
 
     fresh: start a new list, dated now, because the VPN ignores one older than what it has seen.
     """
+    global block_due
     with nss_lock:
-        fresh = fresh and run(["crlutil", "-D", "-d", DB, "-n", CA], check=False).returncode == 0
-        for attempt in range(6):
-            want, have = wanted_blocked(), crl_serials()
-            if have == want or (have is None and not want and not fresh):
-                break
-            if have is None:
-                write_crl("-G", "")
-            else:
-                now = time.strftime("%Y%m%d%H%M%SZ", time.gmtime())
-                script = "".join("addcert %d %s\n" % (s, now) for s in sorted(want - have))
-                script += "".join("rmcert %d\n" % s for s in sorted(have - want))
-                write_crl("-M", script)
-            # A list is only replaced by one dated at least a second later
-            if crl_serials() != want:
-                time.sleep(1.1)
+        block_due = False       # first, so that a change made meanwhile is not forgotten
+        try:
+            update_blocklist(fresh)
+        except Exception:
+            block_due = True
+            raise
+
+
+def update_blocklist(fresh):
+    fresh = fresh and run(["crlutil", "-D", "-d", DB, "-n", CA], check=False).returncode == 0
+    for _ in range(6):
+        want, have = wanted_blocked(), crl_serials()
+        if have == want or (have is None and not want and not fresh):
+            break
+        if have is None:
+            write_crl("-G", "")
         else:
-            raise RuntimeError("the block list could not be updated")
-        refresh_vpn()
+            now = time.strftime("%Y%m%d%H%M%SZ", time.gmtime())
+            script = "".join("addcert %d %s\n" % (s, now) for s in sorted(want - have))
+            script += "".join("rmcert %d\n" % s for s in sorted(have - want))
+            write_crl("-M", script)
+        # A list is only replaced by one dated at least a second later
+        if crl_serials() != want:
+            time.sleep(1.1)
+    else:
+        raise RuntimeError("the block list could not be updated")
+    refresh_vpn()
 
 
 def create_cert(name):
@@ -558,7 +570,18 @@ def dns_within(value, nets):
 
 
 def apply_home(running=True):
-    """Save the rules (the VPN reads them when it starts) and load what changed into the running VPN."""
+    """Save the rules (the VPN reads them when it starts) and load what changed into the running VPN. If that fails, it is tried again."""
+    global home_due
+    home_due = False
+    try:
+        load_home(running)
+    except Exception:
+        home_due = True
+        raise
+
+
+def load_home(running):
+    global home_due
     rules = home_rules()
     text = "".join("conn %s\n%s\n\n" % r for r in rules.items())
     try:
@@ -581,6 +604,7 @@ def apply_home(running=True):
         return here and here.group(1), set(re.findall(r'^"(ikev2-home-[0-9a-f]{12}-[12])": \S+===', p.stdout, re.M))
     address, live_rules = loaded()
     if not address:
+        home_due = True         # it may have been starting, and have read the file just before it changed
         return log("the VPN is not running; it will read the rules of what each client may reach when it starts")
     keep = {n for n in live_rules if n in rules and old.get(n, "").strip() == rules[n].strip()}
     for n in live_rules - keep:
@@ -614,7 +638,7 @@ def read_sessions():
             continue
         ident = m.group(6)
         cn = re.search(r"CN=([^,]+)", ident)
-        out.append({"state": m.group(1), "remote": m.group(2), "since": int(m.group(3)), "rx": int(m.group(4)),
+        out.append({"rule": line.split('"')[1], "state": m.group(1), "remote": m.group(2), "since": int(m.group(3)), "rx": int(m.group(4)),
                     "tx": int(m.group(5)), "cert": cn.group(1).strip() if cn else ident.lstrip("@"), "lease": m.group(7) or ""})
     return out
 
@@ -663,9 +687,49 @@ def new_client(cid, name, cert, serial, created, expires, enabled=True, vpn=""):
             "device": "", "traffic": "all", "reach": [], "auto": False, "wifi": [], "avatar": "", "enabled": enabled, "rx": 0, "tx": 0, "last_seen": 0, "last_ip": "", "last_lease": ""}
 
 
+def catch_up(prev, now, running):
+    """Try again what could not be brought up to date: a block that does not work must not go unnoticed."""
+    if not (block_due or (home_due and running)) or now < prev.get("retry", 0) or not change_lock.acquire(blocking=False):
+        return
+    try:
+        for due, what in ((block_due, apply_blocklist), (home_due and running, apply_home)):
+            if due:
+                try:
+                    what()
+                except Exception as e:
+                    log("not up to date yet, trying again:", e)
+    finally:
+        change_lock.release()
+    prev["retry"] = now + 30
+
+
+def too_free(c, s):
+    """Whether a client that may not reach everything got in by another rule than its own."""
+    return reachable(c) is not None and s["rule"] not in ("ikev2-home-%s-1" % c["id"], "ikev2-home-%s-2" % c["id"])
+
+
+def expire(prev, now):
+    global block_due
+    expired = []
+    with lock:
+        for c in state["clients"].values():
+            if c["enabled"] and c["expires"] and c["expires"] <= now:
+                c["enabled"] = False
+                expired.append(c)
+    if expired:
+        block_due = True
+        prev["retry"] = 0
+        save()
+        for c in expired:
+            log("client expired:", c["name"])
+            history.event("client.expired", c)
+
+
 def poll_once(prev):
     now = time.time()
+    expire(prev, now)
     sessions = read_sessions()
+    catch_up(prev, now, sessions is not None)
     if sessions is None:
         with lock:
             live["ok"] = False
@@ -683,17 +747,6 @@ def poll_once(prev):
         with nss_lock:
             sync_certs()
         by_cert = {c["cert"]: c for c in state["clients"].values()}
-    expired = False
-    with lock:
-        for c in state["clients"].values():
-            if c["enabled"] and c["expires"] and c["expires"] <= now:
-                c["enabled"] = False
-                expired = True
-                log("client expired:", c["name"])
-                history.event("client.expired", c)
-    if expired:
-        save()
-        apply_blocklist()
     merged, counters, drop = {}, {}, []
     dt = max(0.5, now - prev.get("t", now - POLL))
     with lock:
@@ -704,6 +757,12 @@ def poll_once(prev):
                 drop.append(s["state"])
                 if c is None:
                     continue
+            elif too_free(c, s):
+                drop.append(s["state"])
+                if now - prev.setdefault("free", {}).get(c["id"], 0) > 3600:
+                    prev["free"][c["id"]] = now
+                    log("disconnected, because the VPN did not limit what it may reach:", c["name"])
+                    history.event("client.unlimited", c, ip=s["remote"])
             old = state["counters"].get(key, [0, 0])
             drx, dtx = max(0, s["rx"] - old[0]), max(0, s["tx"] - old[1])
             counters[key] = [s["rx"], s["tx"]]
@@ -1335,25 +1394,51 @@ def pack(files, mode="w:gz"):
     return out.getvalue()
 
 
+# What this program consists of. Anyone can download these files without signing in, so they are named one by
+# one: a key or a backup left in the folder must never be among them. Add your own files here and in the Dockerfile.
+PROGRAM = ("manager.py", "install.sh", "Dockerfile", ".dockerignore", "compose.dashboard.yml", "compose.full.yml", "ikev2-easy.service",
+           "LICENSE", "NOTICE.md", "README.md", "SECURITY.md")
+PROGRAM_DIRS = {"www": (".js", ".css", ".html", ".woff2"), "www/people": (".jpg",), "licenses": (".txt",)}
+
+
+def program_files():
+    names = list(PROGRAM)
+    for d, kinds in PROGRAM_DIRS.items():
+        if os.path.isdir(os.path.join(SETUP, d)):
+            names += [d + "/" + n for n in sorted(os.listdir(os.path.join(SETUP, d))) if n.endswith(kinds) and not n.startswith(".")]
+    files = {}
+    for n in names:
+        path = os.path.join(SETUP, n)
+        if os.path.isfile(path) and not os.path.islink(path):
+            with open(path, "rb") as f:
+                files[n] = f.read()
+    return files
+
+
 def make_backup(plain):
     files = collect()
     with lock:
-        keys, wrapped = list(state.get("backup_keys", [])), state.get("backup_lock")
+        keys = list(state.get("backup_keys", []))
     if not plain:
         files["data/keys.json"] = json.dumps(keys).encode()     # for older files; never in an open backup
-    for base, _, names in os.walk(SETUP):           # what it takes to build this page again
-        for n in names:
-            path = os.path.join(base, n)
-            rel = os.path.relpath(path, SETUP)
-            with open(path, "rb") as f:
-                files["setup/" + (n if n == "docker-compose.yml" else "ikev2-easy/" + rel)] = f.read()
+    files.update({"setup/ikev2-easy/" + n: d for n, d in program_files().items()})      # what it takes to build this page again
+    try:
+        with open(os.path.join(SETUP, "docker-compose.yml"), "rb") as f:     # this installation's own settings, if it is mounted there
+            files["setup/docker-compose.yml"] = f.read()
+    except FileNotFoundError:
+        pass
     files["manifest.json"] = json.dumps({"format": 2, "created": int(time.time()), "server": server_name(),
                                          "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}).encode()
     day = time.strftime("%F %T UTC", time.gmtime())
     files["README.txt"] = (README % (day, "")).encode()
     data = pack(files)
-    if plain:
-        return data
+    return data if plain else lock_up(data, day)
+
+
+def lock_up(data, day):
+    """A backup locked with the newest key, which is in there too, locked with the admin password."""
+    with lock:
+        keys, wrapped = state["backup_keys"], state["backup_lock"]
     return pack({"README.txt": (README % (day, BY_HAND)).encode(), "key.id": key_id(keys[-1]).encode(),
                  "key.enc": base64.b64decode(wrapped), "data.enc": crypt(KEY_LOCK, data, keys[-1])}, "w")
 
@@ -1367,6 +1452,93 @@ def unpack(data, mode):
                 raise ValueError("odd content")
             files[info.name] = tar.extractfile(info).read()
     return files
+
+
+# The VPN settings a backup may bring along: what hwdsl2's set-up writes, and harmless relatives. Some others
+# name a program that the VPN runs as root (leftupdown, statsbin), so what is not listed here is refused.
+CONF_KEYS = set("""left leftcert leftsendcert leftsubnet leftrsasigkey leftid leftauth right rightid rightaddresspool rightca
+    rightrsasigkey rightauth authby narrowing dpddelay dpdtimeout dpdaction retransmit-timeout retransmit-interval auto ikev2 keyexchange
+    rekey reauth pfs ike esp phase2 phase2alg ikelifetime salifetime encapsulation fragmentation mobike esn mtu modecfgdns modecfgdomains
+    ms-dh-downgrade""".split())
+
+
+def check_conf(conf):
+    """Refuses VPN settings that could do more than describe the connection of the clients."""
+    try:
+        with open(CONF) as f:
+            if conf == f.read():        # what this server uses already, also if its owner changed it by hand
+                return
+    except FileNotFoundError:
+        pass
+    if re.search(r"[^\t\n\x20-\x7e]", conf):
+        raise ValueError("odd characters in the VPN settings")
+    if not re.search(r"(?m)^conn ikev2-cp$", conf):
+        raise ValueError("no VPN settings")
+    for line in conf.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#") or re.fullmatch(r"conn [A-Za-z0-9_.-]+[ \t]*", line):
+            continue
+        m = re.fullmatch(r"[ \t]+([A-Za-z0-9-]+)[ \t]*=.*", line)
+        if not m or m.group(1).lower() not in CONF_KEYS:
+            raise Problem(400, "This backup has a VPN setting that is not accepted: “%s”. Nothing was changed." % line.strip()[:60])
+
+
+def check_saved(saved):
+    """The saved state from a backup, rebuilt from what is known and valid. These values end up in the VPN's
+    settings and in file names, so a backup gets no more trust than somebody typing into the page."""
+    def need(ok, what):
+        if not ok:
+            raise ValueError("odd " + what)
+
+    def whole(v):
+        return type(v) is int and 0 <= v
+
+    def text(v, size=64):
+        return isinstance(v, str) and len(v) <= size and not re.search(r"[\x00-\x1f\x7f]", v)
+
+    def wifi(v):
+        return isinstance(v, list) and len(v) <= 10 and all(text(w, 32) for w in v)
+
+    u = saved["user"]
+    need(text(u["name"]) and u["name"] and re.fullmatch(r"[A-Za-z0-9._@-]{2,64}", u["username"]), "account")
+    need(re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", u["password"]), "password")
+    need(u.get("totp") is None or re.fullmatch(r"[A-Z2-7]{32}", u["totp"]), "two-factor key")
+    need(whole(u.get("totp_step", 0)), "two-factor step")
+    picture = r"|(art|person|photo):[a-z0-9-]{0,64}"
+    need(re.fullmatch(picture, u.get("avatar", "")), "picture")
+    out = {"user": {k: u[k] for k in ("name", "username", "password", "totp", "totp_step", "avatar") if k in u}, "sessions": {}, "counters": {}, "clients": {}}
+    for cid, c in saved["clients"].items():
+        c = {**new_client(cid, c["name"], c["cert"], c["serial"], 0, c["expires"], c["enabled"]), **c}
+        c = {k: c[k] for k in new_client("", "", "", 0, 0, None)}
+        need(re.fullmatch(r"[0-9a-f]{12}", cid) and c["id"] == cid, "client id")
+        need(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", c["cert"]), "certificate name")
+        need(text(c["name"]) and c["name"] and text(c["vpn"]) and text(c["device"]), "client name")
+        need(all(whole(c[k]) for k in ("serial", "created", "rx", "tx", "last_seen")) and (c["expires"] is None or whole(c["expires"])), "client number")
+        need(type(c["enabled"]) is bool and type(c["auto"]) is bool and wifi(c["wifi"]), "client option")
+        need(re.fullmatch(picture, c["avatar"]), "picture")
+        need(all(re.fullmatch(r"[0-9A-Fa-f.:]{0,45}", c[k]) for k in ("last_ip", "last_lease")), "client address")
+        try:
+            c["reach"] = clean_reach(c["reach"])
+        except Problem as e:
+            raise ValueError(e.message)
+        need(c["traffic"] in ("all", "home", "some") and (c["traffic"] != "some" or c["reach"]), "client networks")
+        out["clients"][cid] = c
+    need(len({c["cert"] for c in out["clients"].values()}) == len(out["clients"]), "certificate used twice")
+    out["revoked"] = saved.get("revoked", [])
+    need(isinstance(out["revoked"], list) and all(whole(s) for s in out["revoked"]), "block list")
+    if "vpn_name" in saved:
+        need(text(saved["vpn_name"]), "VPN name")
+        out["vpn_name"] = saved["vpn_name"]
+    if "wifi" in saved:
+        need(wifi(saved["wifi"]), "Wi-Fi names")
+        out["wifi"] = saved["wifi"]
+    if "password_at" in saved:
+        need(whole(saved["password_at"]), "date")
+        out["password_at"] = saved["password_at"]
+    if saved.get("geo"):
+        g = saved["geo"]
+        need(type(g["on"]) is bool and re.fullmatch(r"|\d{4}-\d\d", g.get("month", "")), "location setting")
+        out["geo"] = {"on": g["on"], "month": g.get("month", "")}
+    return out
 
 
 def open_backup(blob, passwords, keys=()):
@@ -1406,15 +1578,11 @@ def open_backup(blob, passwords, keys=()):
                                                 if n not in ("manifest.json", "README.txt")} != manifest["sha256"]:
             raise ValueError("does not match its own list")
         files = {n: files[n] for n in names if n in files or n not in names[-2:]}
-        saved = json.loads(files["data/manager.json"])
-        if not saved["user"]["password"] or not all({"id", "name", "cert", "serial", "enabled", "expires"} <= set(c) for c in saved["clients"].values()):
-            raise ValueError("no account or clients")
+        saved = check_saved(json.loads(files["data/manager.json"]))
         if used:
             older = json.loads(files.get("data/keys.json", b"[]"))
             used["older"] = [k for k in older if isinstance(k, str) and k != used["key"]]
-        conf = files["ipsec.d/ikev2.conf"].decode()
-        if "conn ikev2-cp" not in conf or re.search(r"(?mi)^\s*(include\b|\S*updown\s*=)", conf):
-            raise ValueError("odd VPN settings")
+        check_conf(files["ipsec.d/ikev2.conf"].decode())
     except (ValueError, KeyError, TypeError, AttributeError, EOFError, OSError, zlib.error, tarfile.TarError) as e:
         log("backup refused:", repr(e)[:200])
         raise damaged
@@ -1463,6 +1631,27 @@ def put(files, saved):
         tidy_devices()
 
 
+BEFORE = os.path.join(DATA, "before-restore")       # what was there before the last restore, in case that goes wrong
+
+
+def write_file(path, data):
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
+def lock_old_copy():
+    """Earlier versions left the copy open, with every key of the VPN in it. Lock it like any backup."""
+    if state.get("backup_lock") and state.get("backup_keys") and os.path.exists(BEFORE + ".tar.gz"):
+        with open(BEFORE + ".tar.gz", "rb") as f:
+            data = f.read()
+        write_file(BEFORE + ("-old" if os.path.exists(BEFORE + ".backup") else "") + ".backup", lock_up(data, time.strftime("%F", time.gmtime(os.path.getmtime(BEFORE + ".tar.gz")))))
+        os.remove(BEFORE + ".tar.gz")
+
+
 def restore_backup(blob, passwords):
     with lock:
         mine = list(state.get("backup_keys", []))
@@ -1472,8 +1661,10 @@ def restore_backup(blob, passwords):
     except subprocess.CalledProcessError:
         raise Problem(400, "This backup is damaged and cannot be used. Nothing was changed.")
     before = collect()
-    with open(os.path.join(DATA, "before-restore.tar.gz"), "wb") as f:      # only root can read it, like the originals
-        f.write(pack(before))
+    if state.get("backup_lock"):
+        write_file(BEFORE + ".backup", make_backup(False))
+    else:       # a new installation has nothing to lock it with, so there it is only kept until this is done
+        write_file(BEFORE + ".tar.gz", pack(before))
     with lock:
         old = json.loads(json.dumps(state))
     same = new_ca == ca_der()
@@ -1506,6 +1697,8 @@ def restore_backup(blob, passwords):
         put(before, old)
         apply_blocklist(fresh=True)
         apply_home()
+        if not old["user"]:
+            os.remove(BEFORE + ".tar.gz")
         raise
     with lock:
         links.clear()
@@ -1513,6 +1706,8 @@ def restore_backup(blob, passwords):
     save()
     if same:
         drop_sessions({s["cert"] for s in read_sessions() or []} - {c["cert"] for c in state["clients"].values() if c["enabled"]})
+    if not old["user"]:
+        os.remove(BEFORE + ".tar.gz")
     log("backup restored")
     return restart
 
@@ -1551,19 +1746,60 @@ def totp_ok(secret, code):
     return None
 
 
-def throttle(ip):
-    n, last = fails.get(ip, (0, 0))
-    if n >= 5 and time.time() - last < min(900, 15 * 2 ** (n - 5)):
-        raise Problem(429, "Too many attempts. Wait a little and try again.")
+@contextlib.contextmanager
+def attempt(ip):
+    """Around every check of a password or code. It counts as failed from the start, because many sent at the
+    same moment would otherwise all be checked before the first one is counted. Taken back if nothing was wrong."""
+    try:
+        who = ipaddress.ip_address(ip)
+        who = str(ipaddress.ip_network((who, 64), strict=False) if who.version == 6 else who)    # a home or server has a whole /64
+    except ValueError:
+        who = ip
+    with lock:
+        n, last = fails.get(who, (0, 0))
+        if n >= 5 and time.time() - last < min(900, 15 * 2 ** min(n - 5, 10)):
+            raise Problem(429, "Too many attempts. Wait a little and try again.")
+        fails.pop(who, None)        # so that the oldest are always first
+        fails[who] = (n + 1, time.time())
+        while len(fails) > 10000:
+            del fails[next(iter(fails))]
+    wrong = False
+    try:
+        yield lambda: fails.pop(who, None)      # call it once somebody has proved who they are
+    except Problem as e:
+        wrong = e.code in (401, 403)
+        raise
+    finally:
+        with lock:
+            if not wrong and who in fails:
+                n, last = fails[who]
+                fails[who] = (max(0, n - 1), last)
 
 
-def failed(ip):
-    if len(fails) > 1000:
-        fails.clear()
-    fails[ip] = (fails.get(ip, (0, 0))[0] + 1, time.time())
+def parse_proxies(v):
+    try:
+        return [ipaddress.ip_network(x) for x in re.split(r"[\s,]+", v) if x]
+    except ValueError as e:
+        sys.exit("TRUSTED_PROXY is not valid: %s" % e)
 
 
-def open_session(remember):
+PROXIES = parse_proxies(os.environ.get("TRUSTED_PROXY", ""))
+
+
+def is_proxy(ip):
+    try:
+        ip = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(ip in n for n in PROXIES if n.version == ip.version)
+
+
+def session_cookie(value, https, age=None):
+    """Over HTTPS the browser never sends it unencrypted, and other names under the same domain cannot set it."""
+    return "%ssession=%s; Path=/; HttpOnly; SameSite=Strict%s%s" % ("__Host-" if https else "", value, "; Secure" if https else "", "" if age is None else "; Max-Age=%d" % age)
+
+
+def open_session(remember, https):
     token = secrets.token_urlsafe(32)
     ttl = LONG_SESSION if remember else SHORT_SESSION
     with lock:
@@ -1571,7 +1807,7 @@ def open_session(remember):
         state["sessions"] = {k: v for k, v in state["sessions"].items() if v > now}
         state["sessions"][hashlib.sha256(token.encode()).hexdigest()] = now + ttl
     save()
-    return "session=%s; Path=/; HttpOnly; SameSite=Strict%s" % (token, "; Max-Age=%d" % ttl if remember else "")
+    return session_cookie(token, https, ttl if remember else None)
 
 
 def public_user():
@@ -1583,15 +1819,7 @@ def public_user():
 
 def source():
     """This very version, also if somebody changed it: the AGPL promises it to everyone who uses the page."""
-    files = {}
-    for base, dirs, names in os.walk(SETUP):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
-        for n in names:
-            path = os.path.join(base, n)
-            if n not in ("docker-compose.yml", ".env"):     # settings of this installation, not source
-                with open(path, "rb") as f:
-                    files["ikev2-easy/" + os.path.relpath(path, SETUP)] = f.read()
-    return pack(files)
+    return pack({"ikev2-easy/" + n: d for n, d in program_files().items()})
 
 
 def guide():
@@ -1629,31 +1857,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
                      ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                       "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
-                     *headers]:
-            self.send_header(k, v)
+                     *([("Connection", "close")] if self.close_connection or self.unread else []), *headers]:
+            self.send_header(k, v)      # "Connection: close" also makes this server close it
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def token(self):
-        m = re.search(r"(?:^|;\s*)session=([A-Za-z0-9_-]+)", self.headers.get("Cookie") or "")
+        cookies = self.headers.get("Cookie") or ""
+        m = re.search(r"(?:^|;\s*)__Host-session=([A-Za-z0-9_-]+)", cookies) or re.search(r"(?:^|;\s*)session=([A-Za-z0-9_-]+)", cookies)
         return m and hashlib.sha256(m.group(1).encode()).hexdigest()
 
     def signed_in(self):
         return bool(state["user"]) and state["sessions"].get(self.token() or "", 0) > time.time()
 
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self.length
         # Only a restore or a picture is big, and only from somebody who may send one
         path, limit = urlsplit(self.path).path, 16384
         if path == "/api/restore" and (self.signed_in() or not state["user"]):
             limit = MAX_BACKUP * 4 // 3 + 4096
         elif path.endswith("/avatar") and self.signed_in():
             limit = MAX_PHOTO * 4 // 3 + 4096
-        if n < 0 or n > limit:
-            self.close_connection = True
+        if n > limit:
             raise Problem(413, "Too large.")
         raw = self.rfile.read(n)
+        self.unread = False
         # A header another website cannot add, so it cannot act in your name
         if self.headers.get("X-Requested-With") != "vpn":
             raise Problem(403, "Refused.")
@@ -1669,10 +1898,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         host = self.headers.get("Host") or ""
         if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9a-fA-F:]+\](:\d{1,5})?", host):
             raise Problem(400, "Not valid.")
-        return ("https" if self.headers.get("X-Forwarded-Proto") == "https" else "http") + "://" + host
+        return ("https" if self.https() else "http") + "://" + host
+
+    def https(self):
+        """Whether the browser came through a proxy with HTTPS. Whoever makes this up only misleads himself."""
+        return (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https"
+
+    def client_ip(self):
+        """Who is asking. Behind a proxy named in TRUSTED_PROXY, the last address in its header that is not a proxy itself."""
+        ip = self.client_address[0]
+        if is_proxy(ip):
+            for x in reversed(",".join(self.headers.get_all("X-Forwarded-For") or []).split(",")):
+                try:
+                    ip = str(ipaddress.ip_address(x.strip()))
+                except ValueError:
+                    break
+                if not is_proxy(ip):
+                    break
+        return ip
+
+    def measure(self):
+        """How long the body is. Until it has been read, the connection may not be used again: what is left of it
+        would pass for the next request, which another website could use to act in your name."""
+        self.unread, self.length = True, 0
+        sizes = self.headers.get_all("Content-Length") or []
+        if self.headers.defects or self.headers.get_payload() or "Transfer-Encoding" in self.headers or len(sizes) > 1 \
+                or not all(re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k) for k in self.headers.keys()) \
+                or not all(re.fullmatch(r"[0-9]{1,15}", v.strip()) for v in sizes):
+            raise Problem(400, "Not valid.")
+        self.length = int(sizes[0]) if sizes else 0
+        self.unread = self.length > 0
 
     def handle_any(self):
         try:
+            self.measure()
             path = urlsplit(self.path)
             self.route(self.command, path.path, parse_qs(path.query))
         except Problem as e:
@@ -1698,7 +1957,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.one_time(m.group(1), query)
         if not path.startswith("/api/"):
             return self.send(404, b"Not found", "text/plain")
-        ip = self.client_address[0]
+        ip = self.client_ip()
         data = {} if get else self.body()
 
         if path == "/api/session" and get:
@@ -1706,12 +1965,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"title": TITLE, "version": VERSION, "needsSetup": not state["user"], "needsCode": bool(SETUP_CODE) and not state["user"],
                                    "user": public_user() if ok else None})
         if not state["user"] and path in ("/api/setup", "/api/restore") and method == "POST":
-            throttle(ip)
-            try:
+            with attempt(ip):
                 check_setup_code(data.get("code"))
-            except Problem:
-                failed(ip)
-                raise
         if path == "/api/setup" and method == "POST":
             username = str(data.get("username") or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9._@-]{2,64}", username):
@@ -1724,43 +1979,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             new_backup_key(data["password"])
             log("administrator account created")
             history.event("admin.created", ip=ip)
-            return self.send(200, {"user": public_user(), "guide": MODE == "full"}, headers=[("Set-Cookie", open_session(False))])
+            return self.send(200, {"user": public_user(), "guide": MODE == "full"}, headers=[("Set-Cookie", open_session(False, self.https()))])
         if path == "/api/login" and method == "POST":
-            throttle(ip)
-            u = state["user"]
-            good = u and check_password(str(data.get("password") or "")[:256], u["password"]) \
-                and hmac.compare_digest(str(data.get("username") or "").strip().lower().encode(), u["username"].lower().encode())
-            if not good:
-                failed(ip)
-                history.event("signin.failed", ip=ip, merge=900)
-                raise Problem(401, "Wrong username or password.")
-            if u.get("totp"):
-                if not data.get("code"):
-                    return self.send(200, {"totpRequired": True})
-                step = totp_ok(u["totp"], data["code"])
-                if step is None or step <= u.get("totp_step", 0):
-                    failed(ip)
+            with attempt(ip) as proved:
+                u = state["user"]
+                good = u and check_password(str(data.get("password") or "")[:256], u["password"]) \
+                    and hmac.compare_digest(str(data.get("username") or "").strip().lower().encode(), u["username"].lower().encode())
+                if not good:
                     history.event("signin.failed", ip=ip, merge=900)
-                    raise Problem(401, "Two Factor Authentication is wrong")
-                u["totp_step"] = step
-            fails.pop(ip, None)
+                    raise Problem(401, "Wrong username or password.")
+                if u.get("totp"):
+                    if not data.get("code"):
+                        return self.send(200, {"totpRequired": True})
+                    with lock:      # each code works once, also when sent twice at the same moment
+                        step = totp_ok(u["totp"], data["code"])
+                        right = step is not None and step > u.get("totp_step", 0)
+                        if right:
+                            u["totp_step"] = step
+                    if not right:
+                        history.event("signin.failed", ip=ip, merge=900)
+                        raise Problem(401, "Two Factor Authentication is wrong")
+                proved()
             if not state.get("backup_lock"):
                 new_backup_key(data["password"])
             history.event("signin", ip=ip)
-            return self.send(200, {"user": public_user()}, headers=[("Set-Cookie", open_session(bool(data.get("remember"))))])
+            return self.send(200, {"user": public_user()}, headers=[("Set-Cookie", open_session(bool(data.get("remember")), self.https()))])
 
         first_run = not state["user"]
         if not self.signed_in() and not (first_run and path == "/api/restore"):
             raise Problem(401, "Sign in first.")
 
         def admin_password():
-            throttle(ip)
-            pw = str(data.get("password") or "")[:256]
-            if not check_password(pw, state["user"]["password"]):
-                failed(ip)
-                raise Problem(403, "The password is wrong.")
-            fails.pop(ip, None)
-            return pw
+            with attempt(ip) as proved:
+                pw = str(data.get("password") or "")[:256]
+                if not check_password(pw, state["user"]["password"]):
+                    raise Problem(403, "The password is wrong.")
+                proved()
+                return pw
 
         if path == "/api/backup" and method == "POST":
             plain = data.get("unencrypted") is True
@@ -1782,14 +2037,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 raise Problem(400, "Not valid.")
             if first_run:
-                throttle(ip)
                 passwords = [str(data.get("password") or "")[:256]]
             else:
                 passwords = [admin_password()]
+                if not state.get("backup_lock"):        # an account from before there were keys
+                    new_backup_key(passwords[0])
             if data.get("filePassword"):
-                throttle(ip)
                 passwords.append(str(data["filePassword"])[:256])
-            with change_lock:
+            with attempt(ip), change_lock:
                 if first_run and state["user"]:
                     raise Problem(403, "The administrator account already exists.")
                 try:
@@ -1797,8 +2052,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except Problem as e:
                     if e.code == 403 and not first_run and len(passwords) == 1:
                         raise Problem(409, "This file was locked somewhere else. Enter the password it was made with as well.")
-                    if e.code == 403:
-                        failed(ip)
                     raise
             history.event("backup.restored", ip=ip)
             return self.send(200, {"restart": restart})
@@ -1806,7 +2059,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with lock:
                 state["sessions"].pop(self.token(), None)
             save()
-            return self.send(200, {}, headers=[("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
+            return self.send(200, {}, headers=[("Set-Cookie", session_cookie("", https, 0)) for https in ((False, True) if self.https() else (False,))])
         if path == "/api/clients" and get:
             with lock:
                 return self.send(200, {"ok": live["ok"] and time.time() - live["updated"] < 15, "now": time.time(), "server": server_name(), "vpnName": state.get("vpn_name", ""), "wifi": state.get("wifi", []), "homeNet": HOME_NET, "lan": LAN_IP if clean_lan(LAN_IP) else "", "geo": geo_view(), "backupAt": state.get("backup"), "backupReady": bool(state.get("backup_lock")), "backupOld": state.get("password_at", 0) > (state.get("backup") or 2**53), "restart": bool(state.get("restart")) and state["restart"] == socket_id(),
@@ -1895,14 +2148,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raise Problem(404, "Not found.")
 
     def account(self, path, data):
-        u, ip = state["user"], self.client_address[0]
+        u, ip = state["user"], self.client_ip()
 
         def confirm():
-            throttle(ip)
-            if not check_password(str(data.get("currentPassword") or "")[:256], u["password"]):
-                failed(ip)
-                raise Problem(403, "The current password is wrong.")
-            fails.pop(ip, None)
+            with attempt(ip) as proved:
+                if not check_password(str(data.get("currentPassword") or "")[:256], u["password"]):
+                    raise Problem(403, "The current password is wrong.")
+                proved()
 
         if path == "/api/me":
             u["name"] = clean_name(data.get("name"))
@@ -1920,6 +2172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/me/totp":
             step = data.get("step")
             if step == "start" and not u.get("totp"):
+                confirm()       # or somebody at an open page could lock its owner out
                 u["totp_new"] = base64.b32encode(secrets.token_bytes(20)).decode()
                 uri = "otpauth://totp/%s:%s?secret=%s&issuer=%s" % (quote(TITLE), quote(u["username"]), u["totp_new"], quote(TITLE))
                 save()
@@ -1963,11 +2216,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
         kind = query.get("os", [DEVICES[c.get("device", "")] or ("android" if "Android" in ua else "windows" if "Windows" in ua else "apple")])[0]
         self.profile(c, kind, attachment=kind != "apple")
         if first:
-            history.event("link", c, kind, self.client_address[0])
+            history.event("link", c, kind, self.client_ip())
 
 
 class Server(http.server.ThreadingHTTPServer):
+    """One thread per connection, so there is a limit: in total, and for one address, which may be a whole home."""
     daemon_threads, request_queue_size = True, 32
+    MOST, MOST_EACH = 200, 50
+
+    def __init__(self, *a):
+        self.count, self.count_lock = {}, threading.Lock()
+        super().__init__(*a)
+
+    def process_request(self, request, client_address):
+        ip = client_address[0]
+        with self.count_lock:
+            full = sum(self.count.values()) >= self.MOST or (self.count.get(ip, 0) >= self.MOST_EACH and not is_proxy(ip))
+            if not full:
+                self.count[ip] = self.count.get(ip, 0) + 1
+        if full:
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:       # no thread could be started
+            self.leave(ip)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.leave(client_address[0])
+
+    def leave(self, ip):
+        with self.count_lock:
+            self.count[ip] -= 1
+            if not self.count[ip]:
+                del self.count[ip]
 
 
 def main():
@@ -1976,6 +2261,10 @@ def main():
     os.makedirs(DATA, exist_ok=True)
     history = History(os.path.join(DATA, "history.db"))
     tidy_devices()
+    try:
+        lock_old_copy()
+    except Exception as e:
+        log("the copy from before the last restore could not be locked:", e)
     for tool in ("certutil", "crlutil", "pk12util", "openssl", "qrencode", "ipsec"):
         if not shutil.which(tool):
             sys.exit("missing tool: " + tool)

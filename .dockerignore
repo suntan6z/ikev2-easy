@@ -8,3 +8,8 @@ docs
 **/._*
 *.backup
 *.tar.gz
+ipsec.d*
+**/*.db
+**/*.p12
+**/*.mobileconfig
+**/*.sswan

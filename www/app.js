@@ -2,6 +2,7 @@
 "use strict";
 /* ---------- small helpers ---------- */
 const P = {
+  out: '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
   image: '<rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>', check: '<path d="M20 6 9 17l-5-5"/>',
   laptop: '<rect width="16" height="11" x="4" y="4" rx="2"/><path d="M2 19h20"/>',
   server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/>',
@@ -529,6 +530,14 @@ function wordmark(title) {
   const [, a, dash, b] = title.match(/^(.+)([-\s])([^-\s]+)$/) || [, title, "", ""];
   return h("span.logo-text", { "aria-hidden": "true" }, h("b", null, a), b && [h("i.dash", null, dash === "-" ? "-" : "\u00a0"), h("i", null, b)]);
 }
+const HOME = "https://github.com/suntan6z/ikev2-easy";
+function footer() {
+  const link = (href, t, props) => h("a", { href, target: "_blank", rel: "noreferrer", ...props }, t, icon("out", "s12"));
+  return h("footer", null,
+    h("div", null, h("b", null, "ikev2-easy"), session.version && h("span.version", null, "v" + session.version), h("span", null, "© 2026 Lorenzo Loconsole")),
+    h("nav", { "aria-label": "About this software" }, link("https://db-ip.com", "IP Geolocation by DB-IP", { id: "geo-credit", hidden: true }), link(HOME + "#readme", "Documentation"),
+      h("a", { href: "https://www.gnu.org/licenses/agpl-3.0.html", target: "_blank", rel: "noreferrer license" }, "AGPL-3.0-only"), h("button", { type: "button", onclick: aboutDialog }, "About")));
+}
 function frame(main) {
   const right = h("div.header-right", null, themeButton()), bg = h("div.glass-bg");
   if (session.user) {
@@ -540,8 +549,7 @@ function frame(main) {
       ...(view && data && data.clients.some(c => c.tx || c.rx) ? [{ label: showCharts ? "Hide Live Charts" : "Show Live Charts", run: () => { showCharts = !showCharts; pref.set("charts", showCharts ? "1" : "0"); drawCharts(); } }] : []), h("hr"),
       { label: "Logout", icon: "logout", red: true, run: async () => { try { await api("logout", {}); } catch { /* signed out already */ } session.user = null; data = null; history.replaceState(null, "", "#/"); route(); } }]));
   }
-  $("app").replaceChildren(h("header", null, bg, h("a.logo", { href: "#/", "aria-label": session.title }, wordmark(session.title)), right), main);
-  if (session.user) main.append(h("p.hint.geo-credit", { id: "geo-credit", hidden: true }, h("a", { href: "https://db-ip.com", target: "_blank", rel: "noreferrer" }, "IP Geolocation by DB-IP")));
+  $("app").replaceChildren(h("header", null, bg, h("a.logo", { href: "#/", "aria-label": session.title }, wordmark(session.title)), right), main, footer());
   credit(); lens(bg);
 }
 
@@ -568,7 +576,7 @@ function setupView() {
       session.user = r.user; session.needsSetup = false; setupCode = ""; route(); if (r.guide) guideDialog();
     });
   } }, askCode && field("sc", "Setup Code", code, CODE_HINT), field("su", "Username", user), pw.nodes, go);
-  frame(h("main.center", null, h("div.surface.panel", null, h("h1", null, "Welcome"), h("p.lead", null, "Create the admin account for this page."), form, h("button.text-btn.restore", { type: "button", onclick: restoreDialog }, "Restore from a backup")), aboutLink()));
+  frame(h("main.center", null, h("div.surface.panel", null, h("h1", null, "Welcome"), h("p.lead", null, "Create the admin account for this page."), form, h("button.text-btn.restore", { type: "button", onclick: restoreDialog }, "Restore from a backup"))));
   (askCode ? code : user).focus();
 }
 
@@ -596,7 +604,6 @@ function aboutDialog() {
     actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), h("a.ui-button.primary", { href: "source.tar.gz", download: "" }, icon("download"), "Source Code")]
   });
 }
-const aboutLink = () => h("button.text-btn.about", { type: "button", onclick: aboutDialog }, "About and source code");
 function loginView() {
   const user = input("text", { autocomplete: "username", placeholder: "Username", required: true }), pw = input("password", { autocomplete: "current-password", placeholder: "Password", required: true });
   const code = input("text", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "7" }), codeField = field("code", "TOTP Code", code); codeField.hidden = true;
@@ -612,7 +619,7 @@ function loginView() {
       });
     }
   }, field("lu", "Username", user), field("lp", "Password", pw), codeField, h("div.remember", { title: "Stay logged after closing the browser" }, rem, h("span", null, "Remember me")), go);
-  frame(h("main.center", null, h("div.surface.panel", null, h("h1", null, "Sign In"), form), aboutLink()));
+  frame(h("main.center", null, h("div.surface.panel", null, h("h1", null, "Sign In"), form)));
   user.focus();
 }
 
@@ -867,10 +874,10 @@ function trafficTable(range, rows) {
 
 const EVENTS = {
   "admin.created": "Admin account created", "signin": "Signed in", "signin.failed": "Failed sign-in", "password": "Password changed", "totp.on": "Two-factor sign-in turned on", "totp.off": "Two-factor sign-in turned off",
-  "client.created": "created", "client.enabled": "enabled", "client.disabled": "disabled", "client.expired": "expired", "client.deleted": "deleted", "profile": ": profile downloaded", "link": ": QR code or link used",
+  "client.created": "created", "client.enabled": "enabled", "client.disabled": "disabled", "client.expired": "expired", "client.deleted": "deleted", "client.unlimited": "disconnected: the VPN did not limit what it may reach", "profile": ": profile downloaded", "link": ": QR code or link used",
   "refused": "Device refused by the VPN", "vpn.down": "VPN stopped responding", "vpn.up": "VPN is back", "backup.saved": "Backup downloaded", "backup.restored": "Backup restored", "history.cleared": "History cleared", "geo.on": "Locations turned on", "geo.off": "Locations turned off"
 };
-const WARN = new Set(["signin.failed", "refused", "vpn.down"]);
+const WARN = new Set(["signin.failed", "refused", "vpn.down", "client.unlimited"]);
 /* A list that loads a page at a time. */
 function pager(path, client, row, none) {
   const list = h("div.rows"), more = h("button.text-btn.more", { type: "button", hidden: true, onclick: () => busy(more, () => get(false)) }, "Show more");
@@ -1007,7 +1014,8 @@ function accountView() {
       two.replaceChildren(group("Two Factor Authentication", [hidden(), h("p.hint.full", null, "Enter your password to disable Two Factor Authentication."), row("tp", "Current Password", p), acts(h("button.ui-button.secondary", null, "Disable Two Factor Authentication"))],
         b => busy(b, async () => { session.user = (await api("me/totp", { step: "disable", currentPassword: p.value })).user; toast("Saved"); accountView(); })));
     } else if (!setup) {
-      two.replaceChildren(group("Two Factor Authentication", [acts(h("button.ui-button.secondary", null, "Enable Two Factor Authentication"))], b => busy(b, async () => { const r = await api("me/totp", { step: "start" }); setTimeout(() => paint2fa(r)); })));
+      const p = pw("current-password");
+      two.replaceChildren(group("Two Factor Authentication", [hidden(), h("p.hint.full", null, "Enter your password to enable Two Factor Authentication."), row("tp", "Current Password", p), acts(h("button.ui-button.secondary", null, "Enable Two Factor Authentication"))], b => busy(b, async () => { const r = await api("me/totp", { step: "start", currentPassword: p.value }); setTimeout(() => paint2fa(r)); })));
     } else {
       const code = input("text", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "7", required: true }), key = input("text", { readonly: "" }); key.value = setup.key;
       const pic = h("div.totp-qr"); pic.append(document.importNode(new DOMParser().parseFromString(setup.svg, "image/svg+xml").documentElement, true));

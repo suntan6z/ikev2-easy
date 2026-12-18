@@ -60,8 +60,10 @@ Your existing devices appear by themselves and keep working. The installer does 
 If your container was started without a volume at `/etc/ipsec.d`, its keys live only inside it. Copy them out **before** you recreate it:
 
 ```bash
-docker cp ipsec-vpn-server:/etc/ipsec.d ./ipsec.d-copy
+docker cp ipsec-vpn-server:/etc/ipsec.d ~/ipsec.d-copy
 ```
+
+That folder holds every key of your VPN, so keep it private and outside the `ikev2-easy` folder.
 
 Then create it again with that folder mounted at `/etc/ipsec.d`.
 
@@ -70,8 +72,10 @@ Then create it again with that folder mounted at `/etc/ipsec.d`.
 The page hands out the keys of your VPN. Treat it like a safe:
 
 - **Do not open its port to the internet.** It speaks plain HTTP. At home, use it on your own network or through the VPN. On a cloud server the installer keeps it on `127.0.0.1`, and you reach it through SSH.
-- If you want it under a public name, put a reverse proxy with HTTPS in front, and turn on two-factor sign-in.
+- If you want it under a public name, put a reverse proxy with HTTPS in front, and turn on two-factor sign-in. The proxy has to send `X-Forwarded-Proto: https`, so that your sign-in is never sent unencrypted. Set `TRUSTED_PROXY` too, or everybody counts as one visitor and a stranger's wrong passwords lock you out as well.
 - The container runs read-only, without Linux capabilities and without access to Docker.
+- The page is what blocks a device on its expiry date. While the page is not running, nothing expires.
+- Before a restore, the page keeps a copy of what was there in its data folder: `before-restore.backup`, locked like every backup.
 - A link or QR code for a device works for 5 minutes, and closes 1 minute after it is first opened.
 
 Found a weakness? See [SECURITY.md](SECURITY.md).
@@ -85,11 +89,10 @@ git pull
 docker compose up -d --build --no-deps ikev2-easy
 ```
 
-**Update the VPN** too. Devices disconnect for a moment:
+**Update the VPN** too. The installer notes the exact version of the VPN image, so it only changes when you run this. Devices disconnect for a moment:
 
 ```bash
-docker compose pull vpn
-docker compose up -d --build
+./install.sh update-vpn
 ```
 
 **Remove it.** This also deletes the keys, so every device loses access:
@@ -110,6 +113,7 @@ They are in `.env`. Run `docker compose up -d` after changing them.
 | `DNS1`, `DNS2` | DNS servers for devices. Read only when the VPN is first made |
 | `HOME_NET` | What "home network only" devices can reach |
 | `WEB_BIND`, `WEB_PORT` | Where the page answers |
+| `TRUSTED_PROXY` | The address of your reverse proxy as the page sees it, or a range. The page then takes the visitor's address from its `X-Forwarded-For`. Leave it empty without a proxy |
 | `SETUP_CODE` | Needed to create the admin account, useless afterwards |
 
 ## How it works

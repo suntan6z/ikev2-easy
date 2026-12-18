@@ -4,6 +4,7 @@
 #   ./install.sh             asks what you need
 #   ./install.sh full        a new IKEv2 VPN server and its page (Docker)
 #   ./install.sh dashboard   only the page, for an IKEv2 VPN you already run
+#   ./install.sh update-vpn  the newest VPN image, for a server made with "full"
 #
 # It never changes or restarts a VPN that is already there, and asks before it installs anything.
 set -euo pipefail
@@ -16,6 +17,7 @@ die()  { printf '\n%s\n' "$*" >&2; exit 1; }
 ask()  { local a; read -r -p "$1${2:+ [$2]}: " a || die "No answer, stopped."; REPLY=${a:-${2:-}}; }
 yes()  { local a; read -r -p "$1 [Y/n]: " a || return 1; [[ ! $a =~ ^[Nn] ]]; }
 is_ip(){ [[ $1 =~ ^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.|$)){4}$ ]] && [[ $1 != *. ]]; }
+is_public(){ [ -n "$1" ] && ! [[ $1 =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 is_name(){ [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 is_net(){ [[ $1 =~ ^([0-9.]+)/([0-9]|[12][0-9]|3[0-2])$ ]] && is_ip "${BASH_REMATCH[1]}"; }
 code() { LC_ALL=C tr -dc 'a-hjkmnp-z2-9' < /dev/urandom 2>/dev/null | head -c 16 || true; }
@@ -45,13 +47,20 @@ ask_place() {
   head2 "Where is this server?"
   say "  1) At home or in an office, behind a router"
   say "  2) In a data centre (VPS, cloud), with its own public address"
-  ask "Your choice" 1
-  PLACE=$REPLY
+  # No default: the wrong answer would open the page to the whole internet
+  while :; do
+    ask "Your choice, 1 or 2"
+    case $REPLY in 1|2) PLACE=$REPLY; break;; esac
+  done
+  WEB_BIND=127.0.0.1
   if [ "$PLACE" = 2 ]; then
-    WEB_BIND=127.0.0.1
     say "The page will only answer on the server itself, because it hands out keys. You open it through SSH."
+  elif is_public "$LAN_IP"; then
+    say "This server has a public address ($LAN_IP), so the page will only answer on the server itself. You open it through SSH."
   else
-    WEB_BIND=0.0.0.0
+    say "Phones need to open the page to scan its QR codes. It is not encrypted, so somebody who can listen in on"
+    say "your network could see your password and the keys of new devices. Without this, you open it through SSH."
+    if yes "Open the page to your own network?"; then WEB_BIND=0.0.0.0; fi
   fi
 }
 
@@ -95,6 +104,28 @@ finish() {
     say "  ${b}http://${LAN_IP:-this-server}:$WEB_PORT/#setup=$SETUP_CODE$n"
     say "Keep port $WEB_PORT closed on your router. Only the VPN itself has to be reachable from outside."
   fi
+}
+
+# The exact VPN image that is there now, so that it only changes when you ask for it
+pin_vpn() {
+  local name=hwdsl2/ipsec-vpn-server
+  docker pull "$name:latest" || die "The VPN image could not be downloaded."
+  VPN_IMAGE=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$name:latest" | grep -m1 -E "(^|/)$name@sha256:[0-9a-f]{64}\$" || true)
+  [ -n "$VPN_IMAGE" ] || die "Docker does not say which version of the VPN image it downloaded."
+}
+
+update_vpn() {
+  grep -qs '^COMPOSE_FILE=compose.full.yml$' .env || die "This is for a VPN that was made here with ./install.sh full."
+  local old
+  old=$(sed -n 's/^VPN_IMAGE=//p' .env)
+  pin_vpn
+  [ "$old" != "$VPN_IMAGE" ] || { say "The VPN is up to date."; exit 0; }
+  say "Now:  ${old:-hwdsl2/ipsec-vpn-server:latest}"
+  say "New:  $VPN_IMAGE"
+  yes "Update? Devices disconnect for a moment" || { say "Nothing was changed."; exit 0; }
+  (umask 077; { grep -v '^VPN_IMAGE=' .env; printf 'VPN_IMAGE=%s\n' "$VPN_IMAGE"; } > .env.new)
+  mv .env.new .env
+  docker compose up -d --build
 }
 
 full() {
@@ -142,8 +173,10 @@ full() {
   say "  Page                 port $WEB_PORT"
   yes "Install now? This downloads the VPN image and starts two containers" || { say "Nothing was changed."; exit 0; }
 
+  pin_vpn
   (umask 077; cat > .env) <<EOF
 COMPOSE_FILE=compose.full.yml
+VPN_IMAGE=$VPN_IMAGE
 VPN_HOST=$VPN_HOST
 DNS1=$DNS1
 DNS2=$DNS2
@@ -222,7 +255,7 @@ dashboard_native() {
   fi
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Python 3.8 or newer is needed."
   install -d /opt/ikev2-easy
-  cp -R manager.py www LICENSE NOTICE.md README.md licenses install.sh Dockerfile compose.*.yml ikev2-easy.service /opt/ikev2-easy/
+  cp -R manager.py www LICENSE NOTICE.md README.md SECURITY.md licenses install.sh Dockerfile .dockerignore compose.*.yml ikev2-easy.service /opt/ikev2-easy/
   (umask 077; cat > /etc/ikev2-easy.env) <<EOF
 MODE=dashboard
 BIND=$WEB_BIND
@@ -268,11 +301,12 @@ routers are not supported. If yours runs in Docker, start it first, or run this 
 
 case ${1:-} in
   full) full;;
+  update-vpn) update_vpn;;
   dashboard) dashboard;;
   "") say "${b}ikev2-easy$n"
       say "  1) Set up an IKEv2 VPN server, with the page to manage it"
       say "  2) Only the page, for an IKEv2 VPN I already run"
       ask "What do you need" 1
       if [ "$REPLY" = 2 ]; then dashboard; else full; fi;;
-  *) sed -n '4,6s/^# *//p' "$(basename "$0")";;
+  *) sed -n '4,7s/^# *//p' "$(basename "$0")";;
 esac
