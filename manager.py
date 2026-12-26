@@ -99,6 +99,15 @@ def save():
 # ---------------------------------------------------------------- history
 
 KEEP = 90 * 86400       # connections, traffic and activity older than this are deleted
+SCHEMA = """
+    CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, name TEXT, remote TEXT,
+        lease TEXT, start INTEGER, last INTEGER, end INTEGER, rx INTEGER, tx INTEGER);
+    CREATE INDEX IF NOT EXISTS connections_client ON connections(client, start);
+    CREATE TABLE IF NOT EXISTS traffic(client TEXT, hour INTEGER, rx INTEGER, tx INTEGER, PRIMARY KEY(client, hour)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, kind TEXT, client TEXT, name TEXT,
+        detail TEXT, ip TEXT, n INTEGER DEFAULT 1, until INTEGER);
+    CREATE TABLE IF NOT EXISTS photos(id TEXT PRIMARY KEY, data BLOB);
+"""
 
 
 class History:
@@ -108,16 +117,7 @@ class History:
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-            CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY AUTOINCREMENT, client TEXT, name TEXT, remote TEXT,
-                lease TEXT, start INTEGER, last INTEGER, end INTEGER, rx INTEGER, tx INTEGER);
-            CREATE INDEX IF NOT EXISTS connections_client ON connections(client, start);
-            CREATE TABLE IF NOT EXISTS traffic(client TEXT, hour INTEGER, rx INTEGER, tx INTEGER, PRIMARY KEY(client, hour)) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, kind TEXT, client TEXT, name TEXT,
-                detail TEXT, ip TEXT, n INTEGER DEFAULT 1, until INTEGER);
-            CREATE TABLE IF NOT EXISTS photos(id TEXT PRIMARY KEY, data BLOB);
-        """)
+        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + SCHEMA)
         self.resume()
 
     def resume(self):
@@ -154,6 +154,7 @@ class History:
             src = sqlite3.connect(path)
             src.backup(self.db)
             src.close()
+            self.db.executescript(SCHEMA)
             self.resume()
 
     def photo(self, who, data=None, remove=False):
@@ -1460,6 +1461,10 @@ CONF_KEYS = set("""left leftcert leftsendcert leftsubnet leftrsasigkey leftid le
     rightrsasigkey rightauth authby narrowing dpddelay dpdtimeout dpdaction retransmit-timeout retransmit-interval auto ikev2 keyexchange
     rekey reauth pfs ike esp phase2 phase2alg ikelifetime salifetime encapsulation fragmentation mobike esn mtu modecfgdns modecfgdomains
     ms-dh-downgrade""".split())
+# Devices sign in with a certificate and nothing else: no shared secret, no raw key, no unauthenticated peers
+SIGNATURE = r"rsasig|ecdsa|rsa(-sha1|-sha2(_256|_384|_512)?)?|ecdsa(-sha2(_256|_384|_512)?)?"
+CONF_VALUES = {"authby": r"(%s)(,(%s))*" % (SIGNATURE, SIGNATURE), "leftauth": SIGNATURE, "rightauth": SIGNATURE,
+               "leftrsasigkey": "%cert", "rightrsasigkey": "%cert"}
 
 
 def check_conf(conf):
@@ -1474,12 +1479,46 @@ def check_conf(conf):
         raise ValueError("odd characters in the VPN settings")
     if not re.search(r"(?m)^conn ikev2-cp$", conf):
         raise ValueError("no VPN settings")
+    refused = "This backup has a VPN setting that is not accepted: “%s”. Nothing was changed."
+    sections = 0
     for line in conf.split("\n"):
-        if not line.strip() or line.lstrip().startswith("#") or re.fullmatch(r"conn [A-Za-z0-9_.-]+[ \t]*", line):
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        m = re.fullmatch(r"[ \t]+([A-Za-z0-9-]+)[ \t]*=.*", line)
-        if not m or m.group(1).lower() not in CONF_KEYS:
-            raise Problem(400, "This backup has a VPN setting that is not accepted: “%s”. Nothing was changed." % line.strip()[:60])
+        # Only the connection this page knows: another one would let devices in that the page never shows
+        if line.startswith("conn"):
+            sections += 1
+            if not re.fullmatch(r"conn ikev2-cp[ \t]*", line) or sections > 1:
+                raise Problem(400, refused % line.strip()[:60])
+            continue
+        m = re.fullmatch(r"[ \t]+([A-Za-z0-9-]+)[ \t]*=[ \t]*(.*?)[ \t]*", line)
+        key = m and m.group(1).lower()
+        if not m or key not in CONF_KEYS or (key in CONF_VALUES and not re.fullmatch(CONF_VALUES[key], m.group(2).strip('"').lower())):
+            raise Problem(400, refused % line.strip()[:60])
+
+
+def check_history(data):
+    """A history file from a backup holds this program's tables and nothing that runs by itself (triggers, views)."""
+    want = sqlite3.connect(":memory:")
+    want.executescript(SCHEMA)
+    columns = lambda db, t: [x[1] for x in db.execute("PRAGMA table_info(%s)" % t)]
+    tables = {t: columns(want, t) for (t,) in want.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    want.close()
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "h"), "wb") as f:
+            f.write(data)
+        db = sqlite3.connect("file:%s?mode=ro" % quote(os.path.join(d, "h")), uri=True)
+        try:
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("damaged history")
+            for kind, name, table in db.execute("SELECT type, name, tbl_name FROM sqlite_master"):
+                if kind not in ("table", "index") or table not in tables:
+                    raise ValueError("odd history: %s %s" % (kind, name[:40]))
+                if kind == "table" and name != "sqlite_sequence" and columns(db, name) != tables[name]:
+                    raise ValueError("odd history table " + name)
+        except sqlite3.DatabaseError as e:
+            raise ValueError("damaged history: %s" % e)
+        finally:
+            db.close()
 
 
 def check_saved(saved):
@@ -1583,6 +1622,7 @@ def open_backup(blob, passwords, keys=()):
             older = json.loads(files.get("data/keys.json", b"[]"))
             used["older"] = [k for k in older if isinstance(k, str) and k != used["key"]]
         check_conf(files["ipsec.d/ikev2.conf"].decode())
+        check_history(files["data/history.db"])
     except (ValueError, KeyError, TypeError, AttributeError, EOFError, OSError, zlib.error, tarfile.TarError) as e:
         log("backup refused:", repr(e)[:200])
         raise damaged
