@@ -1968,6 +1968,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with attempt(ip):
                 check_setup_code(data.get("code"))
         if path == "/api/setup" and method == "POST":
+            # Before the password is hashed, which anybody could otherwise make this server do again and again
+            if state["user"]:
+                raise Problem(403, "The administrator account already exists.")
             username = str(data.get("username") or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9._@-]{2,64}", username):
                 raise Problem(400, "Choose a username of at least 2 letters or digits.")
