@@ -1786,15 +1786,20 @@ def totp_ok(secret, code):
     return None
 
 
+def visitor(ip):
+    """An address as one visitor: a home or server has a whole IPv6 /64."""
+    try:
+        who = ipaddress.ip_address(ip)
+        return str(ipaddress.ip_network((who, 64), strict=False) if who.version == 6 else who)
+    except ValueError:
+        return ip
+
+
 @contextlib.contextmanager
 def attempt(ip):
     """Around every check of a password or code. It counts as failed from the start, because many sent at the
     same moment would otherwise all be checked before the first one is counted. Taken back if nothing was wrong."""
-    try:
-        who = ipaddress.ip_address(ip)
-        who = str(ipaddress.ip_network((who, 64), strict=False) if who.version == 6 else who)    # a home or server has a whole /64
-    except ValueError:
-        who = ip
+    who = visitor(ip)
     with lock:
         n, last = fails.get(who, (0, 0))
         if n >= 5 and time.time() - last < min(900, 15 * 2 ** min(n - 5, 10)):
@@ -1883,8 +1888,47 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
           "/app.css": ("app.css", "text/css; charset=utf-8"), "/fraunces-italic.woff2": ("fraunces-italic.woff2", "font/woff2")}
 
 
+HEAD_TIME = 20              # seconds for the request line and headers, from their first byte
+BODY_RATE = 32 * 1024       # bytes a second, the slowest a body may arrive
+
+
+class Deadline(io.RawIOBase):
+    """Reads a connection until a moment set for each request. The timeout of the socket alone counts from one
+    byte to the next, so a client sending a byte now and then could hold one of the server's threads forever."""
+
+    def __init__(self, sock, idle):
+        self.sock, self.idle, self.until = sock, idle, None     # None: waiting for a request to start
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self.until is not None:
+            left = self.until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the request took too long")
+            self.sock.settimeout(min(self.idle, left))
+        try:
+            n = self.sock.recv_into(b)
+        finally:
+            self.sock.settimeout(self.idle)     # writing the answer may take its time
+        if self.until is None and n:
+            self.until = time.monotonic() + HEAD_TIME
+        return n
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version, sys_version, protocol_version, timeout = "vpn", "", "HTTP/1.1", 20
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.reader = Deadline(self.connection, self.timeout)
+        self.rfile = io.BufferedReader(self.reader)
+
+    def handle_one_request(self):
+        self.reader.until = None
+        super().handle_one_request()
 
     def log_message(self, *a):
         pass
@@ -1921,6 +1965,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             limit = MAX_PHOTO * 4 // 3 + 4096
         if n > limit:
             raise Problem(413, "Too large.")
+        self.reader.until = time.monotonic() + HEAD_TIME + n / BODY_RATE
         raw = self.rfile.read(n)
         self.unread = False
         # A header another website cannot add, so it cannot act in your name
@@ -1976,7 +2021,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.route(self.command, path.path, parse_qs(path.query))
         except Problem as e:
             self.send(e.code, {"error": e.message})
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
             self.close_connection = True
         except Exception:
             log("error:", self.command, traceback.format_exc(limit=4))
@@ -2280,30 +2325,30 @@ class Server(http.server.ThreadingHTTPServer):
         super().__init__(*a)
 
     def process_request(self, request, client_address):
-        ip = client_address[0]
+        ip, who = client_address[0], visitor(client_address[0])
         with self.count_lock:
-            full = sum(self.count.values()) >= self.MOST or (self.count.get(ip, 0) >= self.MOST_EACH and not is_proxy(ip))
+            full = sum(self.count.values()) >= self.MOST or (self.count.get(who, 0) >= self.MOST_EACH and not is_proxy(ip))
             if not full:
-                self.count[ip] = self.count.get(ip, 0) + 1
+                self.count[who] = self.count.get(who, 0) + 1
         if full:
             return self.shutdown_request(request)
         try:
             super().process_request(request, client_address)
         except Exception:       # no thread could be started
-            self.leave(ip)
+            self.leave(who)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.leave(client_address[0])
+            self.leave(visitor(client_address[0]))
 
-    def leave(self, ip):
+    def leave(self, who):
         with self.count_lock:
-            self.count[ip] -= 1
-            if not self.count[ip]:
-                del self.count[ip]
+            self.count[who] -= 1
+            if not self.count[who]:
+                del self.count[who]
 
 
 def main():
