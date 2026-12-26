@@ -1010,9 +1010,9 @@ function accountView() {
   const acts = b => h("div.form-actions", null, b);
   const paint2fa = setup => {
     if (u.totp) {
-      const p = pw("current-password");
-      two.replaceChildren(group("Two Factor Authentication", [hidden(), h("p.hint.full", null, "Enter your password to disable Two Factor Authentication."), row("tp", "Current Password", p), acts(h("button.ui-button.secondary", null, "Disable Two Factor Authentication"))],
-        b => busy(b, async () => { session.user = (await api("me/totp", { step: "disable", currentPassword: p.value })).user; toast("Saved"); accountView(); })));
+      const p = pw("current-password"), code = input("text", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "7", required: true });
+      two.replaceChildren(group("Two Factor Authentication", [hidden(), h("p.hint.full", null, "Enter your password and a code from your authenticator app to disable Two Factor Authentication."), row("tp", "Current Password", p), row("tc", "TOTP Code", code), acts(h("button.ui-button.secondary", null, "Disable Two Factor Authentication"))],
+        b => busy(b, async () => { session.user = (await api("me/totp", { step: "disable", currentPassword: p.value, code: code.value })).user; toast("Saved"); accountView(); })));
     } else if (!setup) {
       const p = pw("current-password");
       two.replaceChildren(group("Two Factor Authentication", [hidden(), h("p.hint.full", null, "Enter your password to enable Two Factor Authentication."), row("tp", "Current Password", p), acts(h("button.ui-button.secondary", null, "Enable Two Factor Authentication"))], b => busy(b, async () => { const r = await api("me/totp", { step: "start", currentPassword: p.value }); setTimeout(() => paint2fa(r)); })));

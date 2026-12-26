@@ -2193,10 +2193,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def account(self, path, data):
         u, ip = state["user"], self.client_ip()
 
-        def confirm():
+        def confirm(code=False):
             with attempt(ip) as proved:
                 if not check_password(str(data.get("currentPassword") or "")[:256], u["password"]):
                     raise Problem(403, "The current password is wrong.")
+                if code:
+                    with lock:      # each code works once, as at sign-in
+                        step = totp_ok(u["totp"], data.get("code"))
+                        right = step is not None and step > u.get("totp_step", 0)
+                        if right:
+                            u["totp_step"] = step
+                    if not right:
+                        raise Problem(403, "Two Factor Authentication is wrong")
                 proved()
 
         if path == "/api/me":
@@ -2227,7 +2235,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 u["totp"], u["totp_step"] = u.pop("totp_new"), t
                 history.event("totp.on", ip=ip)
             elif step == "disable" and u.get("totp"):
-                confirm()
+                confirm(code=True)      # a stolen password alone must not undo the second factor
                 u["totp"] = None
                 history.event("totp.off", ip=ip)
             else:
