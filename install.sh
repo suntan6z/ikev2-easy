@@ -16,6 +16,7 @@ head2(){ printf '\n%s%s%s\n' "$b" "$*" "$n"; }
 die()  { printf '\n%s\n' "$*" >&2; exit 1; }
 ask()  { local a; read -r -p "$1${2:+ [$2]}: " a || die "No answer, stopped."; REPLY=${a:-${2:-}}; }
 yes()  { local a; read -r -p "$1 [Y/n]: " a || return 1; [[ ! $a =~ ^[Nn] ]]; }
+yes_n(){ local a; read -r -p "$1 [y/N]: " a || return 1; [[ $a =~ ^[Yy] ]]; }
 is_ip(){ [[ $1 =~ ^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.|$)){4}$ ]] && [[ $1 != *. ]]; }
 is_public(){ [ -n "$1" ] && ! [[ $1 =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 is_name(){ [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
@@ -53,14 +54,16 @@ ask_place() {
     case $REPLY in 1|2) PLACE=$REPLY; break;; esac
   done
   WEB_BIND=127.0.0.1
+  TLS=""
   if [ "$PLACE" = 2 ]; then
     say "The page will only answer on the server itself, because it hands out keys. You open it through SSH."
   elif is_public "$LAN_IP"; then
     say "This server has a public address ($LAN_IP), so the page will only answer on the server itself. You open it through SSH."
   else
-    say "Phones need to open the page to scan its QR codes. It is not encrypted, so somebody who can listen in on"
-    say "your network could see your password and the keys of new devices. Without this, you open it through SSH."
-    if yes "Open the page to your own network?"; then WEB_BIND=0.0.0.0; fi
+    say "Phones need to open the page to scan its QR codes. The page hands out the keys of your devices, so on"
+    say "your network it uses HTTPS, with a certificate it makes itself: each browser warns once that it does not"
+    say "know it. Without this, the page only answers on the server itself and you open it through SSH."
+    if yes_n "Open the page to your own network?"; then WEB_BIND=0.0.0.0; TLS=self-signed; fi
   fi
 }
 
@@ -85,8 +88,9 @@ ask_home_net() {
 wait_for_page() {
   local i
   for i in $(seq 90); do
-    # Docker accepts connections before the page itself does, so ask for a real answer
-    (exec 3<>"/dev/tcp/127.0.0.1/$WEB_PORT" && printf 'GET /api/session HTTP/1.0\r\n\r\n' >&3 && IFS= read -r -t 5 l <&3 && [[ $l == *" 200 "* ]]) 2>/dev/null && return 0
+    # Docker accepts connections before the page itself does, so ask for a real answer (with HTTPS: the way there)
+    (exec 3<>"/dev/tcp/127.0.0.1/$WEB_PORT" && printf 'GET /api/session HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' >&3 && IFS= read -r -t 5 l <&3 \
+      && [[ $l == *" 200 "* || $l == *" 301 "* ]]) 2>/dev/null && return 0
     sleep 2
   done
   return 1
@@ -101,9 +105,18 @@ finish() {
     say "  ${b}http://localhost:$WEB_PORT/#setup=$SETUP_CODE$n"
   else
     say "Open this link to create your admin account:"
-    say "  ${b}http://${LAN_IP:-this-server}:$WEB_PORT/#setup=$SETUP_CODE$n"
+    say "  ${b}https://${LAN_IP:-this-server}:$WEB_PORT/#setup=$SETUP_CODE$n"
+    local fp; fp=$(fingerprint)
+    say "Your browser warns that it does not know the page's certificate. Go on only if its SHA-256 fingerprint is:"
+    say "  ${fp:-(see the log: \"HTTPS certificate SHA-256 fingerprint\")}"
     say "Keep port $WEB_PORT closed on your router. Only the VPN itself has to be reachable from outside."
   fi
+}
+
+# The page writes its certificate's fingerprint to its log when it starts
+fingerprint() {
+  { if [ "${NATIVE:-}" = 1 ]; then journalctl -u ikev2-easy -n 300 --no-pager; else docker compose logs --no-log-prefix ikev2-easy; fi; } 2>/dev/null \
+    | sed -n 's/.*HTTPS certificate SHA-256 fingerprint: //p' | tail -n 1 || true
 }
 
 # The exact VPN image that is there now, so that it only changes when you ask for it
@@ -183,6 +196,7 @@ DNS2=$DNS2
 HOME_NET=$HOME_NET
 LAN_IP=$LAN_IP
 WEB_BIND=$WEB_BIND
+TLS=$TLS
 WEB_PORT=$WEB_PORT
 SETUP_CODE=$SETUP_CODE
 EOF
@@ -228,6 +242,7 @@ VPN_SOCKET=$VPN_SOCKET
 HOME_NET=$HOME_NET
 LAN_IP=$LAN_IP
 WEB_BIND=$WEB_BIND
+TLS=$TLS
 WEB_PORT=$WEB_PORT
 SETUP_CODE=$SETUP_CODE
 EOF
@@ -238,6 +253,7 @@ EOF
 
 dashboard_native() {
   [ "$(id -u)" = 0 ] || die "Your VPN runs directly on this server. Run this again with sudo."
+  NATIVE=1
   command -v systemctl >/dev/null || die "This needs systemd."
   ask_place
   head2 "The page"
@@ -259,6 +275,7 @@ dashboard_native() {
   (umask 077; cat > /etc/ikev2-easy.env) <<EOF
 MODE=dashboard
 BIND=$WEB_BIND
+TLS=$TLS
 PORT=$WEB_PORT
 HOME_NET=$HOME_NET
 LAN_IP=$LAN_IP
