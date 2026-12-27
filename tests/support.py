@@ -20,7 +20,7 @@ def reset_state(user=None):
 
 class LiveServer:
     def __init__(self, tls=None):
-        self.server = manager.Server(("127.0.0.1", 0), manager.Handler, *([tls] if tls else []))
+        self.server = manager.Server(("127.0.0.1", 0), manager.Handler, tls)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

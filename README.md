@@ -71,7 +71,8 @@ Then create it again with that folder mounted at `/etc/ipsec.d`.
 
 The page hands out the keys of your VPN. Treat it like a safe:
 
-- **Do not open its port to the internet.** It speaks plain HTTP. At home, use it on your own network or through the VPN. On a cloud server the installer keeps it on `127.0.0.1`, and you reach it through SSH.
+- **Do not open its port to the internet.** By default the installer keeps it on `127.0.0.1`, and you reach it through SSH.
+- **On your own network, use HTTPS.** If you let the installer open the page to your network, it turns on HTTPS (`TLS=self-signed`): the page makes its own certificate, so each browser warns once that it does not know it. Compare the fingerprint the installer shows (it is also in the log) before you go on. Without HTTPS, anybody who can listen in on your network sees your password and the keys of new devices. An installation from before 0.1.2 that is open to the network still speaks plain HTTP: add `TLS=self-signed` to `.env` and run `docker compose up -d` (without Docker: to `/etc/ikev2-easy.env`, then `systemctl restart ikev2-easy`).
 - If you want it under a public name, put a reverse proxy with HTTPS in front, and turn on two-factor sign-in. The proxy has to send `X-Forwarded-Proto: https`, so that your sign-in is never sent unencrypted. Set `TRUSTED_PROXY` too, or everybody counts as one visitor and a stranger's wrong passwords lock you out as well.
 - The container runs read-only, without Linux capabilities and without access to Docker.
 - The page is what blocks a device on its expiry date. While the page is not running, nothing expires.
@@ -113,6 +114,8 @@ They are in `.env`. Run `docker compose up -d` after changing them.
 | `DNS1`, `DNS2` | DNS servers for devices. Read only when the VPN is first made |
 | `HOME_NET` | What "home network only" devices can reach |
 | `WEB_BIND`, `WEB_PORT` | Where the page answers |
+| `TLS` | `self-signed` for HTTPS with a certificate the page makes itself; empty for plain HTTP. Plain HTTP to the same port is sent to HTTPS |
+| `TLS_CERT`, `TLS_KEY` | Instead, your own certificate and key as PEM files, as the page sees them (in Docker, mount them first). Read when the page starts |
 | `TRUSTED_PROXY` | The address of your reverse proxy as the page sees it, or a range. The page then takes the visitor's address from its `X-Forwarded-For`. Leave it empty without a proxy |
 | `SETUP_CODE` | Needed to create the admin account, useless afterwards |
 

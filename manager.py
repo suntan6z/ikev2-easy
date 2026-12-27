@@ -12,7 +12,7 @@ shared with the VPN's container, and this program has no access to Docker itself
   delete   = the serial number stays on the list for good, certificate removed
 """
 import base64, contextlib, hashlib, hmac, http.server, io, ipaddress, json, mmap, os, plistlib, re, secrets, shutil, signal
-import socket, sqlite3, struct, subprocess, sys, tarfile, tempfile, threading, time, traceback, urllib.error, urllib.request, uuid, zlib
+import socket, sqlite3, ssl, struct, subprocess, sys, tarfile, tempfile, threading, time, traceback, urllib.error, urllib.request, uuid, zlib
 from urllib.parse import parse_qs, quote, urlsplit
 
 DB = "sql:/etc/ipsec.d"
@@ -31,6 +31,9 @@ MODE = os.environ.get("MODE", "dashboard")                  # "full" = installed
 LAN_IP = os.environ.get("LAN_IP", "")                       # only shown in the set-up guide
 SETUP_CODE = os.environ.get("SETUP_CODE", "")               # whoever has it may create the admin account
 TITLE = os.environ.get("TITLE", "ikev2-easy")
+TLS = os.environ.get("TLS", "").strip().lower()             # "self-signed" = HTTPS with a certificate made here
+TLS_CERT = os.environ.get("TLS_CERT", "")                   # or your own certificate and key, as PEM files
+TLS_KEY = os.environ.get("TLS_KEY", "")
 STATE = os.path.join(DATA, "manager.json")
 POLL = 2
 MAX_PHOTO = 100 * 1024
@@ -1882,6 +1885,87 @@ def check_setup_code(code):
         raise Problem(403, "The setup code is not right. The installer showed it, and it is in the settings file (SETUP_CODE).")
 
 
+# ---------------------------------------------------------------- HTTPS
+
+# Off unless TLS or TLS_CERT is set, because the installer keeps the page on the server itself by default.
+# The certificate made here is not signed by the VPN's authority: then it would also open the VPN.
+TLS_DAYS = 800          # browsers refuse server certificates valid for longer than 825 days
+TLS_RENEW = 30 * 86400
+
+
+def tls_names():
+    """The addresses a browser may open the page under, as subjectAltName entries."""
+    names = ["DNS:localhost", "IP:127.0.0.1"]
+    if clean_lan(LAN_IP):
+        names.append("IP:" + LAN_IP)
+    try:
+        host = server_name()
+    except (OSError, RuntimeError):
+        host = ""
+    try:
+        names.append("IP:" + str(ipaddress.ip_address(host)))
+    except ValueError:
+        if re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+            names.append("DNS:" + host)
+    return [n for n in dict.fromkeys(names) if re.fullmatch(r"(DNS|IP):[A-Za-z0-9.:-]{1,253}", n)]
+
+
+def tls_cert_ok(cert, names):
+    """Whether the certificate made here is still good for a month and names every address."""
+    p = run(["openssl", "x509", "-in", cert, "-noout", "-checkend", str(TLS_RENEW), "-ext", "subjectAltName"], check=False)
+    have = {x.strip().replace("IP Address:", "IP:") for x in re.split(r"[,\n]", p.stdout)}
+    return p.returncode == 0 and set(names) <= have
+
+
+def make_tls_cert(cert, key, names):
+    with tempfile.TemporaryDirectory() as d:
+        cfg = os.path.join(d, "openssl.cnf")
+        with open(cfg, "w") as f:
+            f.write("[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n[dn]\nCN = %s\n[ext]\n"
+                    "basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = serverAuth\n"
+                    "subjectKeyIdentifier = hash\nsubjectAltName = %s\n" % (re.sub(r"[^A-Za-z0-9 ._-]", "", TITLE)[:64] or "ikev2-easy", ", ".join(names)))
+        run(["openssl", "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-days", str(TLS_DAYS), "-config", cfg, "-keyout", key + ".new", "-out", cert + ".new"])
+    os.chmod(key + ".new", 0o600)
+    os.replace(key + ".new", key)
+    os.replace(cert + ".new", cert)
+    log("made a new HTTPS certificate for", ", ".join(n.split(":", 1)[1] for n in names))
+
+
+def tls_fingerprint(cert):
+    with open(cert) as f:
+        pem = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", f.read(), re.S).group(0)
+    return ":".join("%02X" % b for b in hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest())
+
+
+def tls_context():
+    """None for plain HTTP."""
+    if TLS not in ("", "off", "self-signed"):
+        sys.exit("TLS is not valid: use self-signed, or set TLS_CERT and TLS_KEY to your own files.")
+    if TLS_CERT or TLS_KEY:
+        if not (TLS_CERT and TLS_KEY):
+            sys.exit("Set both TLS_CERT and TLS_KEY.")
+        cert, key, own = TLS_CERT, TLS_KEY, True
+    elif TLS == "self-signed":
+        cert, key, own = os.path.join(DATA, "tls.crt"), os.path.join(DATA, "tls.key"), False
+        names = tls_names()
+        if not (os.path.exists(key) and os.path.exists(cert) and tls_cert_ok(cert, names)):
+            make_tls_cert(cert, key, names)
+    else:
+        return None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(cert, key)
+    except (OSError, ssl.SSLError) as e:
+        if own:
+            sys.exit("The HTTPS certificate or key cannot be used: %s" % e)
+        make_tls_cert(cert, key, names)       # a key and certificate that do not belong together
+        ctx.load_cert_chain(cert, key)
+    log("HTTPS certificate SHA-256 fingerprint:", tls_fingerprint(cert))
+    return ctx
+
+
 # ---------------------------------------------------------------- web server
 
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -1979,15 +2063,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Problem(400, "Not valid.")
         return data
 
-    def base_url(self):
+    def host(self):
         host = self.headers.get("Host") or ""
         if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9a-fA-F:]+\](:\d{1,5})?", host):
             raise Problem(400, "Not valid.")
-        return ("https" if self.https() else "http") + "://" + host
+        return host
+
+    def base_url(self):
+        return ("https" if self.https() else "http") + "://" + self.host()
 
     def https(self):
-        """Whether the browser came through a proxy with HTTPS. Whoever makes this up only misleads himself."""
-        return (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https"
+        """Whether the browser came with HTTPS, to this server or through a proxy. Whoever makes the header up only misleads himself."""
+        return isinstance(self.connection, ssl.SSLSocket) or (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https"
+
+    def to_https(self):
+        """Plain HTTP to a page that has HTTPS: nothing but the way there."""
+        self.close_connection = True
+        path = self.path if self.path.startswith("/") else "/"
+        self.send(301, b"Use HTTPS.", "text/plain", [("Location", "https://%s%s" % (self.host(), path))])
 
     def client_ip(self):
         """Who is asking. Behind a proxy named in TRUSTED_PROXY, the last address in its header that is not a proxy itself."""
@@ -2017,6 +2110,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_any(self):
         try:
             self.measure()
+            if self.server.tls and not isinstance(self.connection, ssl.SSLSocket):
+                return self.to_https()
             path = urlsplit(self.path)
             self.route(self.command, path.path, parse_qs(path.query))
         except Problem as e:
@@ -2320,9 +2415,26 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads, request_queue_size = True, 32
     MOST, MOST_EACH = 200, 50
 
-    def __init__(self, *a):
-        self.count, self.count_lock = {}, threading.Lock()
-        super().__init__(*a)
+    def __init__(self, address, handler, tls=None):
+        self.count, self.count_lock, self.tls = {}, threading.Lock(), tls
+        super().__init__(address, handler)
+
+    def finish_request(self, request, client_address):
+        """With HTTPS, the first byte tells a TLS handshake from plain HTTP, which is only sent the way to HTTPS."""
+        if self.tls:
+            request.settimeout(Handler.timeout)     # for the handshake as a whole, not per byte
+            try:
+                if request.recv(1, socket.MSG_PEEK) == b"\x16":
+                    request = self.tls.wrap_socket(request, server_side=True)
+            except (OSError, ValueError):
+                return
+        try:
+            self.RequestHandlerClass(request, client_address, self)
+        finally:
+            if isinstance(request, ssl.SSLSocket):
+                with contextlib.suppress(OSError):
+                    request.shutdown(socket.SHUT_WR)
+                request.close()
 
     def process_request(self, request, client_address):
         ip, who = client_address[0], visitor(client_address[0])
@@ -2371,6 +2483,7 @@ def main():
     if not os.path.exists(CONF):
         sys.exit("No IKEv2 set-up found (%s is missing). With Docker, the VPN needs a volume at /etc/ipsec.d; "
                  "without it, run the VPN's own script ikev2.sh first." % CONF)
+    tls = tls_context()
     with nss_lock:
         sync_certs()
     try:
@@ -2386,8 +2499,8 @@ def main():
     def stop(*_):           # keep the traffic totals when the container stops
         threading.Thread(target=lambda: (save(), history.flush(), os._exit(0))).start()
     signal.signal(signal.SIGTERM, stop)
-    log("ready on port", PORT, "for", server_name())
-    Server((BIND, PORT), Handler).serve_forever()
+    log("ready on port", PORT, "with HTTPS" if tls else "(plain HTTP)", "for", server_name())
+    Server((BIND, PORT), Handler, tls).serve_forever()
 
 
 if __name__ == "__main__":
