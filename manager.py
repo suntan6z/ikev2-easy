@@ -36,6 +36,8 @@ TLS_CERT = os.environ.get("TLS_CERT", "")                   # or your own certif
 TLS_KEY = os.environ.get("TLS_KEY", "")
 STATE = os.path.join(DATA, "manager.json")
 POLL = 2
+POLL_IDLE = 6           # while nobody is connected and nobody has the page open
+WATCHED = 30            # the page counts as open this long after it last asked for the clients
 MAX_PHOTO = 100 * 1024
 MAX_REACH = 10          # addresses or ranges per client
 LINK_TTL = 300          # a one-time link works for 5 minutes...
@@ -49,7 +51,7 @@ scrypt_slots = threading.Semaphore(2)
 change_lock = threading.Lock()      # one create / enable / delete at a time
 reserved = set()                    # certificates being made right now
 links = {}                          # token -> {client, expires, used}
-live = {"ok": False, "updated": 0, "sessions": {}}
+live = {"ok": False, "updated": 0, "sessions": {}, "watched": 0}
 kicked = {}
 fails = {}
 refresh_due = False
@@ -268,12 +270,20 @@ history = None          # opened in main()
 
 # ---------------------------------------------------------------- certificates
 
+names_seen = {}         # (file, inode, change time, size) -> the server's name in it
+
+
 def server_name():
-    with open(CONF) as f:
-        m = re.search(r"^\s*leftid=@?(\S+)", f.read(), re.M)
-    if not m:
-        raise RuntimeError("no leftid in ikev2.conf")
-    return m.group(1)
+    s = os.stat(CONF)
+    key = (CONF, s.st_ino, s.st_mtime_ns, s.st_size)
+    if key not in names_seen:
+        with open(CONF) as f:
+            m = re.search(r"^\s*leftid=@?(\S+)", f.read(), re.M)
+        if not m:
+            raise RuntimeError("no leftid in ikev2.conf")
+        names_seen.clear()
+        names_seen[key] = m.group(1)
+    return names_seen[key]
 
 
 def cert_names():
@@ -1042,6 +1052,12 @@ def geo_view():
     return {"on": geo_on(), "ready": geo_on() and bool(geo_files), "busy": geo["busy"], "error": geo["error"], "month": (state.get("geo") or {}).get("month", ""), "got": geo["got"], "size": geo["size"]}
 
 
+def poll_wait():
+    """Slower while there is nothing to watch: each poll starts a program. A new session is still seen within seconds."""
+    busy = live["sessions"] or time.time() - live["watched"] < WATCHED or block_due or home_due or refresh_due
+    return POLL if busy else POLL_IDLE
+
+
 def poller():
     prev = {}
     while True:
@@ -1050,7 +1066,7 @@ def poller():
             geo_renew()
         except Exception:
             log("poll failed:", traceback.format_exc(limit=3))
-        time.sleep(POLL)
+        time.sleep(poll_wait())
 
 
 # ---------------------------------------------------------------- clients
@@ -2245,6 +2261,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {}, headers=[("Set-Cookie", session_cookie("", https, 0)) for https in ((False, True) if self.https() else (False,))])
         if path == "/api/clients" and get:
             with lock:
+                live["watched"] = time.time()
                 return self.send(200, {"ok": live["ok"] and time.time() - live["updated"] < 15, "now": time.time(), "server": server_name(), "vpnName": state.get("vpn_name", ""), "wifi": state.get("wifi", []), "homeNet": HOME_NET, "lan": LAN_IP if clean_lan(LAN_IP) else "", "geo": geo_view(), "backupAt": state.get("backup"), "backupReady": bool(state.get("backup_lock")), "backupOld": state.get("password_at", 0) > (state.get("backup") or 2**53), "restart": bool(state.get("restart")) and state["restart"] == socket_id(),
                                        "clients": [client_view(c) for c in state["clients"].values()]})
         if path == "/api/clients" and method == "POST":
