@@ -2505,6 +2505,8 @@ def main():
         sys.exit("No IKEv2 set-up found (%s is missing). With Docker, the VPN needs a volume at /etc/ipsec.d; "
                  "without it, run the VPN's own script ikev2.sh first." % CONF)
     tls = tls_context()
+    if not state["user"] and not SETUP_CODE:
+        log("warning: SETUP_CODE is empty, so whoever opens the page first can create the admin account")
     with nss_lock:
         sync_certs()
     try:
