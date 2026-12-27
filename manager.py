@@ -1416,7 +1416,7 @@ def pack(files, mode="w:gz"):
 
 # What this program consists of. Anyone can download these files without signing in, so they are named one by
 # one: a key or a backup left in the folder must never be among them. Add your own files here and in the Dockerfile.
-PROGRAM = ("manager.py", "install.sh", "Dockerfile", ".dockerignore", "compose.dashboard.yml", "compose.full.yml", "ikev2-easy.service",
+PROGRAM = ("manager.py", "install.sh", "Dockerfile", ".dockerignore", "compose.dashboard.yml", "compose.full.yml", "compose.build.yml", "ikev2-easy.service",
            "LICENSE", "NOTICE.md", "README.md", "SECURITY.md")
 PROGRAM_DIRS = {"www": (".js", ".css", ".html", ".woff2"), "www/people": (".jpg",), "licenses": (".txt",)}
 

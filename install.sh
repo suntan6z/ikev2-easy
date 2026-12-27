@@ -85,6 +85,17 @@ ask_home_net() {
   done
 }
 
+start_docker() {
+  local file
+  file=$(sed -n 's/^COMPOSE_FILE=//p' .env)
+  if docker compose pull; then
+    docker compose up -d
+  else
+    say "The ready-made page image could not be downloaded. Building it on this server instead."
+    docker compose -f "$file" -f compose.build.yml up -d --build
+  fi
+}
+
 wait_for_page() {
   local i
   for i in $(seq 90); do
@@ -138,7 +149,7 @@ update_vpn() {
   yes "Update? Devices disconnect for a moment" || { say "Nothing was changed."; exit 0; }
   (umask 077; { grep -v '^VPN_IMAGE=' .env; printf 'VPN_IMAGE=%s\n' "$VPN_IMAGE"; } > .env.new)
   mv .env.new .env
-  docker compose up -d --build
+  docker compose up -d
 }
 
 full() {
@@ -200,7 +211,7 @@ TLS=$TLS
 WEB_PORT=$WEB_PORT
 SETUP_CODE=$SETUP_CODE
 EOF
-  docker compose up -d --build
+  start_docker
   say "The VPN is making its keys. This can take a minute or two."
   wait_for_page || die "The page has not started. See what it says with: docker compose logs"
   finish
@@ -246,7 +257,7 @@ TLS=$TLS
 WEB_PORT=$WEB_PORT
 SETUP_CODE=$SETUP_CODE
 EOF
-  docker compose up -d --build
+  start_docker
   wait_for_page || die "The page has not started. See what it says with: docker compose logs"
   finish
 }
@@ -271,7 +282,7 @@ dashboard_native() {
   fi
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Python 3.8 or newer is needed."
   install -d /opt/ikev2-easy
-  cp -R manager.py www LICENSE NOTICE.md README.md SECURITY.md licenses install.sh Dockerfile .dockerignore compose.*.yml ikev2-easy.service /opt/ikev2-easy/
+  cp -R manager.py www LICENSE NOTICE.md README.md SECURITY.md licenses install.sh Dockerfile .dockerignore compose.dashboard.yml compose.full.yml compose.build.yml ikev2-easy.service /opt/ikev2-easy/
   (umask 077; cat > /etc/ikev2-easy.env) <<EOF
 MODE=dashboard
 BIND=$WEB_BIND

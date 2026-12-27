@@ -83,11 +83,23 @@ Found a weakness? See [SECURITY.md](SECURITY.md).
 
 ## Look after it
 
-**Update the page.** The VPN is not restarted:
+**Update the page.** The VPN is not restarted. Each push to GitHub publishes a new image at `ghcr.io/suntan6z/ikev2-easy:latest`.
+
+On a NAS such as UGREEN, open the Docker app and update the project when it offers one. That pulls the new image.
+
+From a terminal:
 
 ```bash
-git pull
-docker compose up -d --build --no-deps ikev2-easy
+docker compose pull ikev2-easy
+docker compose up -d --no-deps ikev2-easy
+```
+
+An installation from before this change still builds the page on the server. Switch it once: replace `compose.full.yml` or `compose.dashboard.yml` with the new file, then run the two commands above. After that, later updates can be the one click in the Docker app.
+
+To build the page on the server instead of downloading it:
+
+```bash
+docker compose -f compose.full.yml -f compose.build.yml up -d --build --no-deps ikev2-easy
 ```
 
 **Update the VPN** too. The installer notes the exact version of the VPN image, so it only changes when you run this. Devices disconnect for a moment:
@@ -118,6 +130,7 @@ They are in `.env`. Run `docker compose up -d` after changing them.
 | `TLS_CERT`, `TLS_KEY` | Instead, your own certificate and key as PEM files, as the page sees them (in Docker, mount them first). Read when the page starts |
 | `TRUSTED_PROXY` | The address of your reverse proxy as the page sees it, or a range. The page then takes the visitor's address from its `X-Forwarded-For`. Leave it empty without a proxy |
 | `SETUP_CODE` | Needed to create the admin account, useless afterwards |
+| `IKEV2_IMAGE` | The page image. Default: `ghcr.io/suntan6z/ikev2-easy:latest` |
 
 ## How it works
 

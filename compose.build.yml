@@ -1,0 +1,9 @@
+# Build the page on this machine, instead of downloading the published image.
+#   docker compose -f compose.full.yml -f compose.build.yml up -d --build
+#   docker compose -f compose.dashboard.yml -f compose.build.yml up -d --build
+services:
+  ikev2-easy:
+    build:
+      context: .
+      args:
+        VPN_IMAGE: "${VPN_IMAGE:-hwdsl2/ipsec-vpn-server:latest}"

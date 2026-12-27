@@ -2,10 +2,7 @@
 name: ikev2-easy
 services:
   ikev2-easy:
-    build:
-      context: .
-      args: { VPN_IMAGE: "${VPN_IMAGE:?run install.sh first}" }
-    image: ikev2-easy:latest
+    image: ${IKEV2_IMAGE:-ghcr.io/suntan6z/ikev2-easy:latest}
     container_name: ikev2-easy
     restart: unless-stopped
     read_only: true
