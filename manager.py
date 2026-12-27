@@ -2436,6 +2436,10 @@ class Server(http.server.ThreadingHTTPServer):
                     request.shutdown(socket.SHUT_WR)
                 request.close()
 
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError, socket.timeout)):     # a visitor that went away
+            super().handle_error(request, client_address)
+
     def process_request(self, request, client_address):
         ip, who = client_address[0], visitor(client_address[0])
         with self.count_lock:
