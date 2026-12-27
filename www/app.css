@@ -154,6 +154,7 @@ input[type=checkbox].check { width: 18px; height: 18px; margin: 0; accent-color:
 .switch:active::before { width: 33px; } .switch[aria-checked=true]:active::before { transform: translateX(15px); }
 .switch:disabled { opacity: .6; }
 .otl { margin-top: 14px; display: flex; align-items: flex-start; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 13px; line-height: 18px; color: var(--muted); }
+.setup-link { margin-top: 14px; } .setup-link .otl { margin-top: 8px; } .setup-link .link { word-break: break-all; }
 .otl a { word-break: break-all; font-variant-numeric: tabular-nums; } .otl a:hover { color: var(--foreground); }
 
 .empty { display: flex; min-height: 16rem; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; text-align: center; color: var(--muted); }

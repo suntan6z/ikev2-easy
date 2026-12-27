@@ -25,7 +25,8 @@ const P = {
   trash: '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
   back: '<circle cx="12" cy="12" r="10"/><path d="m12 8-4 4 4 4"/><path d="M16 12H8"/>',
   ok: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>', alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
-  loader: '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>', clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+  loader: '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>', clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  share: '<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" x2="12" y1="2" y2="15"/>'
 };
 function icon(name, cls = "") {
   const t = document.createElement("template");
@@ -220,6 +221,65 @@ function named(c, then) {
   vpn.focus();
 }
 
+/* iPhone and iPad install an Apple profile as soon as it is downloaded. That is right for a client tagged
+   iPhone or iPad, and wrong for a Mac, PC or other device: there the file has to be sent on. */
+const handheld = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const installsHere = c => c.device === "iphone" || c.device === "ipad";
+const shareOut = c => handheld && !installsHere(c);
+const heldFiles = new Map(), heldReady = new Map();
+const fileLabel = (disp, fallback) => ((/filename="([^"]+)"/.exec(disp || "") || [])[1] || fallback);
+const canShareFile = file => { try { return !!(navigator.canShare && navigator.canShare({ files: [file] })); } catch { return false; } };
+function holdFile(href) {
+  if (!heldFiles.has(href)) heldFiles.set(href, fetch(href, { cache: "no-store" }).then(async r => {
+    if (!r.ok) {
+      if (r.status === 401 && session.user) { session.user = null; route(); }
+      throw new Error((await r.json().catch(() => ({}))).error || "Something went wrong.");
+    }
+    const blob = await r.blob(), name = fileLabel(r.headers.get("Content-Disposition"), "configuration");
+    const typed = new File([blob], name, { type: blob.type || "application/octet-stream" });
+    const file = canShareFile(typed) ? typed : new File([blob], name, { type: "application/octet-stream" });
+    heldReady.set(href, file);
+    return file;
+  }).catch(e => { heldFiles.delete(href); heldReady.delete(href); throw e instanceof Error ? e : new Error("The server did not answer. Check your connection."); }));
+  return heldFiles.get(href);
+}
+function saveHeld(file) {
+  const u = URL.createObjectURL(file);
+  h("a", { href: u, download: file.name }).click();
+  setTimeout(() => URL.revokeObjectURL(u), 30000);
+}
+function shareWhenReady(file) {
+  dialog({
+    title: "Send the file",
+    body: h("p.gap", null, "The file is ready. Send it with AirDrop, or save it in Files. Do not open it on this device."),
+    actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"),
+      h("button.ui-button.primary", { type: "button", onclick: () => { navigator.share({ files: [file] }).then(close).catch(e => { if (e.name !== "AbortError") { saveHeld(file); close(); } }); } }, icon("share"), "Share")]
+  });
+}
+function offerFile(file, gesture) {
+  if (handheld && canShareFile(file)) {
+    if (!gesture) { shareWhenReady(file); return; }
+    return navigator.share({ files: [file] }).catch(e => {
+      if (e.name === "AbortError") return;
+      if (e.name === "NotAllowedError") shareWhenReady(file);
+      else { saveHeld(file); toast("Saved. Open Files to send it on, for example with AirDrop. Do not open the file on this device."); }
+    });
+  }
+  saveHeld(file);
+  if (handheld) toast("Saved. Open Files to send it on, for example with AirDrop. Do not open the file on this device.");
+}
+/* Share must start in the tap itself, or iPhone refuses it. If the file is not here yet, ask again once it is. */
+function giveFile(href) {
+  const ready = heldReady.get(href);
+  if (ready) return Promise.resolve(offerFile(ready, true));
+  return holdFile(href).then(file => offerFile(file, false)).catch(e => { toast(e.message, true); });
+}
+const takeFile = (c, href) => shareOut(c) ? giveFile(href) : h("a", { href, download: "" }).click();
+function fileAction(c, f, cls, label) {
+  if (!shareOut(c) && f.href) return h("a" + cls, { href: f.href, download: "" }, icon("download"), label || f.label);
+  return h("button" + cls, { type: "button", onclick: e => f.run ? f.run() : busy(e.currentTarget, () => giveFile(f.href)) }, icon(shareOut(c) ? "share" : "download"), label || f.label);
+}
+
 /* file = which download it takes (none: depends on the model); words = what else it can be found by */
 const DEVICES = {
   iphone: { name: "iPhone", file: "apple", qr: true, words: "ios apple phone mobile" },
@@ -328,15 +388,42 @@ const STEPS = {
   windows: ["Open the downloaded .p12 file, choose Local Machine, and leave the password empty.", "Add an IKEv2 VPN to the server below that signs in with a certificate."],
   linux: ["Install strongSwan for NetworkManager.", "Add an IKEv2 VPN to the server below with this .p12 file. Its password is empty."]
 };
+function setupLink(c) {
+  const box = h("div.setup-link");
+  if (/^(localhost|127\.|\[::1\])/.test(location.hostname)) {
+    box.append(h("p.hint", null, "This page is open as “" + location.hostname + "”, so the computer cannot use a link. Share the file instead."));
+    return box;
+  }
+  box.append(h("p.hint", null, "Preparing a link…"));
+  api("clients/" + c.id + "/link", {}).then(r => {
+    const copy = h("button.text-btn", { type: "button", onclick: async () => {
+      try { await navigator.clipboard.writeText(r.url); toast("Link copied. Open it on the computer while it is on the home Wi-Fi."); }
+      catch { toast("The link could not be copied.", true); }
+    } }, icon("copy", "s14"), "Copy");
+    box.replaceChildren(
+      h("p.hint", null, "If the computer is on the home Wi-Fi, open this link there. It works for 5 minutes, and not from the internet."),
+      h("div.otl", null, h("a.link", { href: r.url, target: "_blank", rel: "noreferrer" }, r.url), copy));
+  }).catch(e => { box.replaceChildren(h("p.hint", null, e.message)); });
+  return box;
+}
 function fileDialog(c) {
+  const files = downloads(c), href = `api/clients/${c.id}/configuration`, handoff = shareOut(c);
+  if (handoff) DEVICES[c.device].file ? holdFile(href).catch(() => {}) : files.forEach(f => f.href && holdFile(f.href).catch(() => {}));
   if (!DEVICES[c.device].file) return dialog({
-    title: "Set Up " + c.name, body: [h("p.gap", null, DEVICES[c.device].hint), downloads(c).map(f => h("a.ui-button.secondary.wide.file", { href: f.href, download: "" }, icon("download"), f.label))],
+    title: "Set Up " + c.name, body: [h("p.gap", null, DEVICES[c.device].hint), handoff && h("p.hint", null, "Send the file to that device. Do not open it here."), files.map(f => fileAction(c, f, ".ui-button.secondary.wide.file")), handoff && setupLink(c)],
     actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close")]
   });
   const win = c.device === "windows", guide = "https://github.com/hwdsl2/setup-ipsec-vpn/blob/master/docs/ikev2-howto.md#configure-ikev2-vpn-clients";
+  const steps = handoff ? [
+    "If " + c.name + " is nearby, tap Share and send the file with AirDrop. Do not open it on this phone: it holds that computer’s key.",
+    "If " + c.name + " is on the home Wi-Fi, open the link below on that computer, or open this page there and download the file.",
+    ...STEPS[c.device]
+  ] : STEPS[c.device];
   dialog({
-    title: "Set Up " + c.name, body: [h("ol.steps", null, STEPS[c.device].map(t => h("li", null, t))), c.device !== "mac" && h("p.hint", null, "Server: ", h("strong", null, data.server), ". ", h("a.link", { href: guide, target: "_blank", rel: "noreferrer" }, win ? "Step-by-step guide for Windows" : "Step-by-step guide for Linux"))],
-    actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), h("a.ui-button.primary", { href: `api/clients/${c.id}/configuration`, download: "" }, icon("download"), "Download")]
+    title: "Set Up " + c.name, body: [h("ol.steps", null, steps.map(t => h("li", null, t))), c.device !== "mac" && h("p.hint", null, "Server: ", h("strong", null, data.server), ". ", h("a.link", { href: guide, target: "_blank", rel: "noreferrer" }, win ? "Step-by-step guide for Windows" : "Step-by-step guide for Linux")), handoff && setupLink(c)],
+    actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), handoff
+      ? h("button.ui-button.primary", { type: "button", onclick: e => busy(e.currentTarget, () => giveFile(href)) }, icon("share"), "Share")
+      : h("a.ui-button.primary", { href, download: "" }, icon("download"), "Download")]
   });
 }
 
@@ -396,10 +483,15 @@ function restoreDialog() {
 
 function qrDialog(c) {
   // The code holds this page's own address, and "localhost" means something else on a phone
-  if (/^(localhost|127\.|\[::1\])/.test(location.hostname)) return dialog({
+  if (/^(localhost|127\.|\[::1\])/.test(location.hostname)) {
+    if (shareOut(c)) holdFile(`api/clients/${c.id}/configuration`).catch(() => {});
+    return dialog({
     title: "Set Up " + c.name, body: [h("p.gap", null, "A phone cannot open this page under the address “" + location.hostname + "”, so there is no QR code. Download the file and send it to the device privately, for example with AirDrop or a cable: it holds the device’s key.")],
-    actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), h("a.ui-button.primary", { href: `api/clients/${c.id}/configuration`, download: "" }, icon("download"), "Download")]
-  });
+    actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), shareOut(c)
+      ? h("button.ui-button.primary", { type: "button", onclick: e => busy(e.currentTarget, () => giveFile(`api/clients/${c.id}/configuration`)) }, icon("share"), "Share")
+      : h("a.ui-button.primary", { href: `api/clients/${c.id}/configuration`, download: "" }, icon("download"), "Download")]
+    });
+  }
   const box = h("div.qr", null, icon("loader", "spin s20")), time = h("span.qr-time", null, "");
   let timer, svg = null, svgText = "";
   const png = () => new Promise((res, rej) => {
@@ -424,7 +516,12 @@ function qrDialog(c) {
   }).catch(e => { d.close(); toast(e.message, true); });
 }
 const downloads = c => [["Apple (iPhone, iPad, Mac)", "apple"], ["Android (strongSwan)", "android"], ["Windows or Linux (.p12)", "windows"]].filter(([, os]) => !c.device || !DEVICES[c.device].file || DEVICES[c.device].file === os)
-  .map(([label, os]) => { const href = `api/clients/${c.id}/configuration?os=${os}`; return c.vpnName ? { label, icon: "download", href, download: "" } : { label, icon: "download", run: () => named(c, () => h("a", { href, download: "" }).click()) }; });
+  .map(([label, os]) => {
+    const href = `api/clients/${c.id}/configuration?os=${os}`, ic = shareOut(c) ? "share" : "download";
+    return c.vpnName ? (shareOut(c) ? { label, icon: ic, href, run: () => giveFile(href) } : { label, icon: ic, href, download: "" })
+      : { label, icon: ic, run: () => named(c, () => takeFile(c, href)) };
+  });
+const warmFiles = (c, items) => { if (shareOut(c)) items.forEach(f => f.href && holdFile(f.href).catch(() => {})); return items; };
 const deleteDialog = (c, after) => confirmDialog({
   title: "Delete Client", label: "Delete Client", done: "Client deleted",
   text: ["Are you sure you want to delete ", h("strong", null, c.name), "? This action cannot be undone."],
@@ -589,7 +686,7 @@ async function guideDialog() {
     body: h("ol.steps", null,
       h("li", null, b("Open your router. "), "Forward the UDP ports ", b("500"), " and ", b("4500"), " to ", g.lan ? b(g.lan) : "this server", ". A cloud server has no router: open the two ports in its firewall instead."),
       h("li", null, b("Check the address. "), ...(isIp ? ["Devices connect to ", b(g.server), ". It has to be your public address, and it must not change."] : g.address ? ["Devices connect to ", b(g.server), ", which now leads to ", b(g.address), ". That has to be your public address. If yours changes from time to time, use dynamic DNS."] : [b(g.server), " does not lead anywhere yet. Create a DNS record for it that points to your public address."])),
-      h("li", null, b("Add a device. "), "Choose New Client, then scan the code with the phone, or open the downloaded file on a computer."),
+      h("li", null, b("Add a device. "), "Choose New Client, then scan the code with the phone, or open the downloaded file on a computer. From a phone, share a Mac or PC file with AirDrop, or open its short-lived link on that computer while it is on the home Wi-Fi."),
       h("li", null, b("Try it from outside. "), "Switch the phone to mobile data and turn the VPN on. It shows here as Online.")),
     actions: close => [h("button.ui-button.secondary", { type: "button", onclick: close }, "Close"), h("button.ui-button.primary", { type: "button", onclick: () => { d.close(); location.hash = "#/"; (async () => { if (!data) await load(); createDialog(); })(); } }, icon("plus"), "New Client")]
   });
@@ -706,7 +803,7 @@ function makeCard(id) {
     h("div.left", null, e.pick, h("div.who", null, h("div.name-row", null, e.name, e.status), e.addr, e.seen)),
     e.transfer,
     h("div.controls", null, h("div.enable", null, e.sw), h("div.btns", null, h("a.icon-button", { href: "#/clients/" + id, title: "Edit", "aria-label": "Edit" }, icon("edit")), e.qr,
-      menu(ib("Download Configuration", "download"), () => downloads(cur())), e.otlBtn))), e.otl);
+      menu(ib("Download Configuration", "download"), () => warmFiles(cur(), downloads(cur()))), e.otlBtn))), e.otl);
   // The whole row opens the client; its picture selects it, and its buttons do what they say
   e.root.addEventListener("click", x => { if (!x.target.closest("a, button, .controls, .otl") && !String(getSelection())) location.hash = "#/clients/" + id; });
   return e;
@@ -994,7 +1091,7 @@ function clientView(id) {
   const past = h("div", { hidden: true }), pastBtn = h("button.surface.disclose.big", { type: "button", "aria-expanded": "false", onclick: () => { past.hidden = !past.hidden; pastBtn.setAttribute("aria-expanded", String(!past.hidden)); past.replaceChildren(...(past.hidden ? [] : [statsBlock(id)])); } }, h("h2", null, "History and statistics"), icon("chevron", "turn"));
   const dl = h("button.ui-button.secondary", { type: "button" }, icon("download"), "Download Configuration", icon("chevron", "s14"));
   frame(h("main.page-container", null, h("a.back", { href: "#/" }, icon("back"), "Clients"), h("div.title-row", null, pictureButton(clientPicture(c), c.name, () => pictureDialog({ title: "Picture for " + c.name, path: "clients/" + id + "/avatar", current: c.avatar, fallback: clientPicture({ ...c, avatar: "" }), fallbackName: c.name, key: "art", choices: ["iphone", "iphone-home", "ipad", "ipad-home", ...Object.keys(DEVICES).slice(2)].map(k => ({ src: art(k), label: MORE_ART[k] || DEVICES[k].name, value: k })), done: async () => { await load(); clientView(id); } })), h("h1.page-title", null, c.name)), form, pastBtn, past,
-    h("section.surface.form-group", { style: "margin-top:12px" }, h("h2", null, "Actions"), h("div.act.full", null, h("button.ui-button.secondary", { type: "button", disabled: !c.enabled, onclick: () => named(c, () => install(data.clients.find(x => x.id === id))) }, icon(usesQr(c.device) ? "qr" : "laptop"), usesQr(c.device) ? "Show QR Code" : "How to Set Up"), menu(dl, () => downloads(c)),
+    h("section.surface.form-group", { style: "margin-top:12px" }, h("h2", null, "Actions"), h("div.act.full", null, h("button.ui-button.secondary", { type: "button", disabled: !c.enabled, onclick: () => named(c, () => install(data.clients.find(x => x.id === id))) }, icon(usesQr(c.device) ? "qr" : "laptop"), usesQr(c.device) ? "Show QR Code" : "How to Set Up"), menu(dl, () => warmFiles(c, downloads(c))),
       h("button.ui-button.danger", { type: "button", onclick: () => deleteDialog(c, () => { location.hash = "#/"; }) }, "Delete")))));
 }
 

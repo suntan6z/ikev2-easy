@@ -2422,7 +2422,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 l["expires"] = min(l["expires"], time.time() + LINK_GRACE)
         ua = self.headers.get("User-Agent") or ""
         kind = query.get("os", [DEVICES[c.get("device", "")] or ("android" if "Android" in ua else "windows" if "Windows" in ua else "apple")])[0]
-        self.profile(c, kind, attachment=kind != "apple")
+        # Apple QR links stay inline so an iPhone or iPad can install them.
+        # A computer client gets a file the Mac or PC can save.
+        computer = c.get("device") in ("mac", "windows", "linux", "other")
+        self.profile(c, kind, attachment=kind != "apple" or computer)
         if first:
             history.event("link", c, kind, self.client_ip())
 
