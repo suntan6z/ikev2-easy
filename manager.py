@@ -26,7 +26,7 @@ DATA = os.environ.get("DATA_DIR", "/data")
 WWW = os.environ.get("WWW_DIR", "/app/www")
 BIND = os.environ.get("BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 MODE = os.environ.get("MODE", "dashboard")                  # "full" = installed together with the VPN
 LAN_IP = os.environ.get("LAN_IP", "")                       # only shown in the set-up guide
 SETUP_CODE = os.environ.get("SETUP_CODE", "")               # whoever has it may create the admin account

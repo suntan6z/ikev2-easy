@@ -127,6 +127,8 @@ The VPN is [Libreswan](https://libreswan.org), set up by [hwdsl2's image](https:
 - Blocking puts the certificate on a revocation list that the running VPN reads at once.
 - "Home network only" is a rule on the server, so the device cannot change it.
 
+Its tests need only Python and `openssl`: `python3 -m unittest discover -s tests`.
+
 ## Not possible
 
 - Consoles, most TVs and smart home devices cannot run an IKEv2 VPN. Put the VPN on their router instead.
